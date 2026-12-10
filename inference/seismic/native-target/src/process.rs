@@ -305,9 +305,10 @@ mod linux {
 
     /// Heap blocks in use, by the sizes allocated: what glibc's arenas
     /// hold in use and what it mapped for single large blocks. None with
-    /// another C library, which reports neither.
+    /// another C library, or a glibc older than 2.33, which report no
+    /// count that does not wrap (`mallinfo` counts in `int` fields).
     pub(super) fn malloc_live_bytes() -> Option<u64> {
-        #[cfg(target_env = "gnu")]
+        #[cfg(all(target_env = "gnu", libc_mallinfo2))]
         {
             /// `struct mallinfo2` of `<malloc.h>`.
             #[repr(C)]
@@ -331,7 +332,7 @@ mod linux {
             let info = unsafe { mallinfo2() };
             Some((info.uordblks + info.hblkhd) as u64)
         }
-        #[cfg(not(target_env = "gnu"))]
+        #[cfg(not(all(target_env = "gnu", libc_mallinfo2)))]
         None
     }
 }
