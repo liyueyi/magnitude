@@ -22,12 +22,15 @@
 //! programs move that, and on a device whose memory is the host's (GB10)
 //! so does every allocation and page the system makes, so a measurement
 //! beside other work read 3.96 MB a one-node graph and nothing a chain, a
-//! negative term. Where NVML counts no process (no NVML: Windows) it reads
-//! what the device holds of everyone's, and says so. Either reading can
-//! still move under the measurement (another thread of the process, a
-//! graph the process destroyed whose memory the driver hands on), so each
-//! slope is measured twice, interleaved, and a measurement whose repeats
-//! differ by more than its resolution is refused rather than kept.
+//! negative term. Where NVML counts no process (no NVML: Windows, Tegra)
+//! it reads what the device holds of everyone's, and says so. Either
+//! reading can still move under the measurement (another thread of the
+//! process, a graph the process destroyed whose memory the driver hands
+//! on), so each slope is measured twice, interleaved, and a measurement
+//! whose repeats differ by more than its resolution is refused rather than
+//! kept — except where only the whole device's holding is readable and its
+//! memory is the host's, where that movement is the system's own and
+//! unmeasurable: the unmeasured bound prices the graphs there instead.
 
 use crate::driver::{self, Edge, KernelNodeParams};
 use crate::executor::Device;
@@ -485,6 +488,15 @@ impl Holdings {
         })
     }
 
+    /// Whether the reading counts only this process (`false` counts the whole
+    /// device: no NVML, Windows). A whole-device reading also moves with other
+    /// work and, on a device whose memory is the host's, with every page the
+    /// system makes: a slope it reads that does not repeat cannot be told
+    /// apart from that movement by a repeat alone.
+    fn device_level(&self) -> bool {
+        !matches!(self, Self::Process(..))
+    }
+
     fn read(&self, device: &Device) -> Result<u64, ExecutionError> {
         match self {
             #[cfg(not(target_os = "windows"))]
@@ -532,9 +544,26 @@ fn measure(device: &Device, programs: &CudaPtxPrograms) -> Result<GraphCost, Exe
     let second = (slope(1)?, slope(CHAIN)?);
     drop(kept);
     drop(formed);
-    let (single, chained) = agreed(first, second, granule)?;
-    let (graph, launch) = terms(single, chained)?;
-    Ok(GraphCost::Pooled { graph, launch, granule })
+    match agreed(first, second, granule) {
+        Ok((single, chained)) => {
+            let (graph, launch) = terms(single, chained)?;
+            Ok(GraphCost::Pooled { graph, launch, granule })
+        }
+        Err(reason) if holdings.device_level() => {
+            // Only the whole device's holding is readable (no NVML), and on
+            // a device whose memory is the host's that reading moves with the
+            // system itself, so a slope that does not repeat is unmeasurable
+            // there: the bound prices the graphs instead of a figure the
+            // measurement cannot establish.
+            tracing::warn!(
+                ordinal = device.ordinal(),
+                reason = %reason,
+                "the device's graph cost is unmeasurable through its whole-device memory; pricing at the unmeasured bound"
+            );
+            Ok(UNMEASURED)
+        }
+        Err(reason) => Err(reason),
+    }
 }
 
 /// The slopes of two interleaved measurements, `(one-node graph, chain)`
