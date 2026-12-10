@@ -1442,7 +1442,9 @@ pub(crate) fn allocation_error(
 /// Where device `ordinal`'s memory is the host's, its driver's memory of
 /// this process, counted in the process's footprint while held: what its
 /// context holds, read from NVML once, and every allocation made on it.
-/// Windows reports no footprint at all.
+/// Windows reports no footprint at all. A driver that ships no NVML (Tegra)
+/// counts its allocations exactly and its context not at all: the count
+/// NVML would give has no other readable source, and no figure is guessed.
 #[cfg(not(target_os = "windows"))]
 fn counted_driver_memory(
     ordinal: u32,
@@ -1453,7 +1455,18 @@ fn counted_driver_memory(
         return Ok(None);
     }
     seismic_native_target::process::count_driver_memory(u128::from_le_bytes(descriptor.uuid), || {
-        crate::nvml::context_bytes(descriptor.uuid)
+        match crate::nvml::context_bytes(descriptor.uuid) {
+            Ok(context) => Ok(context),
+            Err(crate::nvml::ProcessMemoryError::Unavailable) => {
+                tracing::warn!(
+                    ordinal,
+                    "the device's driver ships no NVML: its context's own hold is uncounted, \
+                     while every allocation on it is still counted exactly"
+                );
+                Ok(0)
+            }
+            Err(error) => Err(error),
+        }
     })
     .map(Some)
     .map_err(|error| {
