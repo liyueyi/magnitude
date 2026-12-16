@@ -8,6 +8,32 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
 
+/// Read a target-qualified build variable before its host-wide fallback.
+fn target_env(name: &str, target: &str) -> Option<OsString> {
+    let underscored = target.replace('-', "_");
+    let upper = underscored.to_ascii_uppercase();
+    [
+        format!("{name}_{target}"),
+        format!("{name}_{underscored}"),
+        format!("{name}_{upper}"),
+    ]
+    .into_iter()
+    .find_map(env::var_os)
+}
+
+/// Read a target-qualified build variable before its host-wide fallback.
+fn target_env(name: &str, target: &str) -> Option<OsString> {
+    let underscored = target.replace('-', "_");
+    let upper = underscored.to_ascii_uppercase();
+    [
+        format!("{name}_{target}"),
+        format!("{name}_{underscored}"),
+        format!("{name}_{upper}"),
+    ]
+    .into_iter()
+    .find_map(env::var_os)
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-check-cfg=cfg(libc_mallinfo2)");
@@ -26,8 +52,30 @@ fn main() {
     )
     .expect("write the probe source");
     let compiled = out.join("mallinfo2_probe");
-    let compiler = env::var_os("CC").unwrap_or_else(|| OsString::from("cc"));
-    let linked = Command::new(compiler)
+    let target = env::var("TARGET").expect("cargo sets TARGET");
+    for name in ["CC", "CFLAGS"] {
+        println!("cargo:rerun-if-env-changed={name}");
+        println!("cargo:rerun-if-env-changed={name}_{target}");
+        println!(
+            "cargo:rerun-if-env-changed={name}_{}",
+            target.replace('-', "_")
+        );
+        println!(
+            "cargo:rerun-if-env-changed={name}_{}",
+            target.replace('-', "_").to_ascii_uppercase()
+        );
+    }
+    // A host compiler can probe the host libc while Rust links against an
+    // older target sysroot. Prefer target-qualified compiler and flags.
+    let compiler = target_env("CC", &target)
+        .or_else(|| env::var_os("CC"))
+        .unwrap_or_else(|| OsString::from("cc"));
+    let flags = target_env("CFLAGS", &target).or_else(|| env::var_os("CFLAGS"));
+    let mut command = Command::new(compiler);
+    if let Some(flags) = flags {
+        command.args(flags.to_string_lossy().split_whitespace());
+    }
+    let linked = command
         .arg(&source)
         .arg("-o")
         .arg(&compiled)
