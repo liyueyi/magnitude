@@ -695,6 +695,9 @@ mod tests {
         account.allocated(64);
         assert_eq!(account.held_bytes(), None);
         assert_eq!(driver_bytes(), None);
+        let reading = ProcessMemory::read();
+        assert_eq!(reading.footprint_bytes, None);
+        assert_eq!(reading.graphics_bytes, None);
         drop(account);
         assert_eq!(driver_bytes(), Some(0));
     }
