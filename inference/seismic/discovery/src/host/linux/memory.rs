@@ -157,14 +157,11 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
         sys.text(&path).map(|stat| (path, stat))
     });
     let own_field = |key: &str| own.as_ref().and_then(|(path, stat)| stat_field(path, stat, key));
-    // The machine's refaults are feedback enough on their own: where the
-    // process's own cgroup counts none (a cgroup v1 host, or a root cgroup
-    // without a readable `memory.stat`), growth into cache others use is
-    // still observed machine-wide, so `own` counts nothing rather than the
-    // host reading as having no feedback of any kind.
+    // Machine refaults remain useful without an attributable own cgroup.
+    // Preserve that distinction: no readable own counter is not a zero count.
     let harm = machine.map(|machine| Harm {
         machine,
-        own: own.as_ref().and_then(|(_, stat)| refault_count(stat)).unwrap_or(0),
+        own: own.as_ref().and_then(|(_, stat)| refault_count(stat)),
     });
     let cold_own = own_field("inactive_anon");
     let own_reclaimed = sys
