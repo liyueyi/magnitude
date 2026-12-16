@@ -21,19 +21,6 @@ fn target_env(name: &str, target: &str) -> Option<OsString> {
     .find_map(env::var_os)
 }
 
-/// Read a target-qualified build variable before its host-wide fallback.
-fn target_env(name: &str, target: &str) -> Option<OsString> {
-    let underscored = target.replace('-', "_");
-    let upper = underscored.to_ascii_uppercase();
-    [
-        format!("{name}_{target}"),
-        format!("{name}_{underscored}"),
-        format!("{name}_{upper}"),
-    ]
-    .into_iter()
-    .find_map(env::var_os)
-}
-
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-check-cfg=cfg(libc_mallinfo2)");
