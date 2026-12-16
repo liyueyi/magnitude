@@ -680,7 +680,7 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
         }),
         harm: Some(Harm {
             machine: statistics.decompressions.saturating_add(statistics.swapins),
-            own,
+            own: Some(own),
         }),
         pressure,
         // A release of anonymous memory returns its pages in the call, and
