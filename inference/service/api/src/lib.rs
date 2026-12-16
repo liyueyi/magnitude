@@ -422,22 +422,26 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
         ))
 }
 
-async fn authorize(State(capability): State<Arc<str>>, request: Request, next: Next) -> Response {
+/// Whether `headers` present `capability` as their bearer credential, compared without
+/// short-circuiting on the first differing byte.
+fn carries_capability(capability: &str, headers: &axum::http::HeaderMap) -> bool {
     let expected = format!("Bearer {capability}");
-    let supplied = request
-        .headers()
+    let supplied = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    let matches = supplied.len() == expected.len()
+    supplied.len() == expected.len()
         && supplied
             .bytes()
             .zip(expected.bytes())
             .fold(0_u8, |difference, (left, right)| {
                 difference | (left ^ right)
             })
-            == 0;
-    if matches {
+            == 0
+}
+
+async fn authorize(State(capability): State<Arc<str>>, request: Request, next: Next) -> Response {
+    if carries_capability(&capability, request.headers()) {
         next.run(request).await
     } else {
         (
@@ -498,10 +502,21 @@ fn until_shutdown<S: futures_util::Stream + Send + 'static>(
 pub struct HealthResponse {
     status: &'static str,
     ready: bool,
-    version: &'static str,
-    api_version: u32,
-    instance_id: String,
-    native_build: String,
+    // The fields below identify the build and instance. They are absent from
+    // an answer that did not carry the owner capability: a peer on the LAN
+    // sees only that the service is up (see `health`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    version: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    api_version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    instance_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    native_build: Option<String>,
 }
 
 pub trait ModelInstanceController: Send + Sync + 'static {
@@ -670,14 +685,25 @@ impl IntoResponse for ApiError {
 #[utoipa::path(get, path = "/health", operation_id = "health", tag = "system", responses(
     (status = 200, description = "ICN is running", body = HealthResponse)
 ))]
-async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
+async fn health(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Json<HealthResponse> {
+    // Liveness is public; who is running is not. Without the owner capability
+    // (when one is configured) the answer carries no build or instance identity,
+    // so a peer on the LAN cannot fingerprint the service. With no capability
+    // configured every route is open and there is no boundary to withhold past.
+    let identified = state
+        .authorization
+        .as_deref()
+        .is_none_or(|capability| carries_capability(capability, &headers));
     Json(HealthResponse {
         status: "ok",
         ready: true,
-        version: env!("CARGO_PKG_VERSION"),
-        api_version: state.identity.api_version,
-        instance_id: state.identity.instance_id,
-        native_build: state.identity.native_build,
+        version: identified.then_some(env!("CARGO_PKG_VERSION")),
+        api_version: identified.then_some(state.identity.api_version),
+        instance_id: identified.then(|| state.identity.instance_id.clone()),
+        native_build: identified.then(|| state.identity.native_build.clone()),
     })
 }
 
@@ -2989,12 +3015,39 @@ mod tests {
                 .with_model_controller(Arc::new(StubModelInstanceController))
                 .with_authorization("private-capability"),
         );
-        let health = service
+        // Health stays reachable without the capability, but answers only
+        // liveness: no version, build or instance identity.
+        let public_health = service
             .clone()
             .oneshot(Request::get("/health").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(health.status(), StatusCode::OK);
+        assert_eq!(public_health.status(), StatusCode::OK);
+        let public: Value =
+            serde_json::from_slice(&public_health.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(public, json!({ "status": "ok", "ready": true }));
+
+        // The owner's capability still reads the identity readiness checks compare.
+        let owned_health = service
+            .clone()
+            .oneshot(
+                Request::get("/health")
+                    .header("authorization", "Bearer private-capability")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(owned_health.status(), StatusCode::OK);
+        let owned: Value =
+            serde_json::from_slice(&owned_health.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(owned["status"], "ok");
+        assert_eq!(owned["ready"], true);
+        assert_eq!(owned["apiVersion"], API_VERSION);
+        assert_eq!(owned["instanceId"], "embedded");
+        assert_eq!(owned["nativeBuild"], "unknown");
 
         for (method, path) in [
             ("GET", "/api/v1/instances"),
@@ -3044,6 +3097,85 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(protocol.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// The body limit is the router's, not a handler's: a payload one byte past
+    /// [`magnitude_serving::MAX_HTTP_BODY_BYTES`] is refused with `413` before the
+    /// protocol handler decodes it, while a payload of exactly the limit still
+    /// reaches one. Nothing mounts a CORS layer, so no response (or preflight)
+    /// carries its headers.
+    #[tokio::test]
+    async fn oversized_bodies_are_refused_and_no_cors_layer_is_mounted() {
+        let service = test_app(
+            AppState::new().with_model_controller(Arc::new(StubModelInstanceController)),
+        );
+        let post = |body: Vec<u8>| {
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        // Exactly the limit reaches the handler, which answers for itself.
+        let mut at_limit = b"{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"padding\":\"".to_vec();
+        at_limit.resize(magnitude_serving::MAX_HTTP_BODY_BYTES - 2, b' ');
+        at_limit.extend_from_slice(b"\"}");
+        assert_eq!(at_limit.len(), magnitude_serving::MAX_HTTP_BODY_BYTES);
+        let reached = service.clone().oneshot(post(at_limit)).await.unwrap();
+        assert_ne!(reached.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // One byte more is refused, as a payload too large rather than as
+        // malformed JSON: the body is a valid request that only the limit rejects.
+        let mut oversized = b"{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"padding\":\"".to_vec();
+        oversized.resize(magnitude_serving::MAX_HTTP_BODY_BYTES - 1, b' ');
+        oversized.extend_from_slice(b"\"}");
+        assert_eq!(oversized.len(), magnitude_serving::MAX_HTTP_BODY_BYTES + 1);
+        let refused = service.clone().oneshot(post(oversized.clone())).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let anthropic_refused = service
+            .clone()
+            .oneshot(
+                Request::post("/anthropic/v1/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(oversized))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anthropic_refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let anthropic_body: Value = serde_json::from_slice(
+            &anthropic_refused.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(anthropic_body["error"]["type"], "request_too_large");
+
+        let plain = service
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            plain
+                .headers()
+                .get(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+        let preflight = service
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v1/instances")
+                    .header("origin", "https://example.invalid")
+                    .header("access-control-request-method", "GET")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            preflight
+                .headers()
+                .get(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
     }
 
     use magnitude_service_contracts::models::{

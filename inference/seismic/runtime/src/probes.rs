@@ -137,6 +137,32 @@ pub(crate) fn stored<P: Probes>(store: &dyn ArtifactStore, identity: &Identity, 
     }
 }
 
+/// Whether `store` lacks any device-property probe result declared by `info`'s
+/// backend at its current probe revision (`Probes::unrun`). Opens no device
+/// and runs no probes; backends without declared probes return `false`.
+pub fn has_unrun(
+    topology: &seismic_topology::DeviceTopology,
+    info: &seismic_topology::Executor,
+    store: &dyn ArtifactStore,
+) -> bool {
+    match info.selector() {
+        #[cfg(not(target_os = "macos"))]
+        seismic_topology::ExecutorSelector::Vulkan { .. } => {
+            let Some(identity) = topology.executor_identity(info.id()) else {
+                return false;
+            };
+            !stored::<seismic_vulkan::Probed>(store, &identity, seismic_vulkan::probe::REVISION)
+                .unrun()
+                .is_empty()
+        }
+        #[cfg(target_os = "macos")]
+        seismic_topology::ExecutorSelector::Vulkan { .. } => false,
+        seismic_topology::ExecutorSelector::HostCpu
+        | seismic_topology::ExecutorSelector::Metal { .. }
+        | seismic_topology::ExecutorSelector::Cuda { .. } => false,
+    }
+}
+
 /// One probe's run that kept nothing, which the next job runs again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProbeFailure {
@@ -453,7 +479,7 @@ mod tests {
         let program = directory.join("probe");
         std::fs::write(
             &program,
-            "#!/bin/sh\n[ \"$1 $2 $3\" = 'seismic-probe vulkan device' ] || exit 1\ncase \"$4\" in\n  rte_32_division) echo probing; echo 'answer 1' ;;\n  cooperative_matrix_f16) echo probing; echo 'answer 1' ;;\n  wide_accumulators) echo probing; echo 'the compiler trapped' >&2; kill -SEGV $$ ;;\n  thread_registers) [ -e \"$0.ran\" ] && { echo probing; kill -KILL $$; }; touch \"$0.ran\"; echo 'no device' >&2; kill -SEGV $$ ;;\n  register_file) echo probing; echo 'registers: measured' >&2; echo 'answer 65536' ;;\nesac\n",
+            "#!/bin/sh\n[ \"$1 $2 $3\" = 'seismic-probe vulkan device' ] || exit 1\ncase \"$4\" in\n  rte_32_division) echo probing; echo 'answer 1' ;;\n  float16_arithmetic) echo probing; echo 'answer 1' ;;\n  logical_subgroup_ops) echo probing; echo 'answer 1' ;;\n  cooperative_matrix_f16) echo probing; echo 'answer 1' ;;\n  wide_accumulators) echo probing; echo 'the compiler trapped' >&2; kill -SEGV $$ ;;\n  thread_registers) [ -e \"$0.ran\" ] && { echo probing; kill -KILL $$; }; touch \"$0.ran\"; echo 'no device' >&2; kill -SEGV $$ ;;\n  register_file) echo probing; echo 'registers: measured' >&2; echo 'answer 65536' ;;\nesac\n",
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -469,10 +495,12 @@ mod tests {
         let first = run::<Probed>(&store, &identity, 1, &program, &device, later);
         let kept = first.kept.iter().map(|kept| (kept.probe, kept.result.clone())).collect::<Vec<_>>();
         assert_eq!(kept[0], ("rte_32_division", ProbeResult::Answer(1)));
-        assert_eq!(kept[1], ("cooperative_matrix_f16", ProbeResult::Answer(1)));
-        assert!(matches!(&kept[2], ("wide_accumulators", ProbeResult::Unanswerable(reason)) if reason.contains("the compiler trapped")));
-        assert_eq!(kept[3], ("register_file", ProbeResult::Answer(65536)));
-        assert_eq!(first.kept[3].report, "registers: measured");
+        assert_eq!(kept[1], ("float16_arithmetic", ProbeResult::Answer(1)));
+        assert_eq!(kept[2], ("logical_subgroup_ops", ProbeResult::Answer(1)));
+        assert_eq!(kept[3], ("cooperative_matrix_f16", ProbeResult::Answer(1)));
+        assert!(matches!(&kept[4], ("wide_accumulators", ProbeResult::Unanswerable(reason)) if reason.contains("the compiler trapped")));
+        assert_eq!(kept[5], ("register_file", ProbeResult::Answer(65536)));
+        assert_eq!(first.kept[5].report, "registers: measured");
         assert!(matches!(&first.failures[..], [ProbeFailure::Failed { probe: "thread_registers", reason }] if reason.contains("before it began probing")));
         let probed: Probed = stored(&store, &identity, 1);
         assert_eq!(probed.unrun(), ["thread_registers"]);
@@ -527,5 +555,51 @@ mod report_truncation_tests {
         // Edge case: max_bytes smaller than the final character.
         assert_eq!(truncate_report_tail("🦀", 2), "");
         assert_eq!(truncate_report_tail("🦀", 0), "");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn has_unrun_detects_missing_and_stale_vulkan_probe_revisions() {
+        use crate::artifacts::MemoryStore;
+        use seismic_lang::device::{ProbeResult, Probes};
+
+        let store = MemoryStore::default();
+        let topology = seismic_topology::fixtures::recorded::ryzen_7530u_windows();
+        let gpu = topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == seismic_topology::BackendName::Vulkan)
+            .expect("fixture Vulkan GPU");
+        let cpu = topology
+            .executors()
+            .iter()
+            .find(|e| e.backend() == seismic_topology::BackendName::Cpu)
+            .expect("fixture CPU");
+        let identity = topology.executor_identity(gpu.id()).unwrap();
+
+        // CPU has no probes; Vulkan GPU with an empty store has unrun probes.
+        assert!(!has_unrun(&topology, cpu, &store));
+        assert!(has_unrun(&topology, gpu, &store));
+
+        // Storing all probes under an older revision still leaves the current revision unrun.
+        let mut complete = seismic_vulkan::Probed::default();
+        for (name, _) in <seismic_vulkan::Probed as Probes>::PROBES {
+            complete.record(name, ProbeResult::Answer(1)).unwrap();
+        }
+        let encoded = postcard::to_allocvec(&complete).unwrap();
+        let stale_rev = seismic_vulkan::probe::REVISION.saturating_sub(1);
+        store.put(NAMESPACE, &key::<seismic_vulkan::Probed>(&identity, stale_rev), &encoded);
+        assert!(
+            has_unrun(&topology, gpu, &store),
+            "stale probe revision must still report unrun probes for the current revision"
+        );
+
+        // Once all probes are stored at the current revision, has_unrun becomes false.
+        store.put(
+            NAMESPACE,
+            &key::<seismic_vulkan::Probed>(&identity, seismic_vulkan::probe::REVISION),
+            &encoded,
+        );
+        assert!(!has_unrun(&topology, gpu, &store));
     }
 }

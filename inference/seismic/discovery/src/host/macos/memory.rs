@@ -640,6 +640,7 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
             own: None,
         },
         evicted_anon,
+        swap_used,
         own_reclaimed: Some(OwnReclaimed {
             bytes: task.compressed,
             stored: compressed_stored(task.compressed, stored, logical),
@@ -683,6 +684,7 @@ pub(crate) fn sample_with_limits(sys: &impl Sys, limit: &StoreMemoryLimit) -> Ho
             own: Some(own),
         }),
         pressure,
+        psi_stall_us: None,
         // A release of anonymous memory returns its pages in the call, and
         // a growth counts at its first touch.
         lag: Lag {

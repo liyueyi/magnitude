@@ -2,6 +2,7 @@
 //! status and one OpenAI-style error body (`{error: {message, type, param,
 //! code}}`); Anthropic and WebSocket framings are derived from that body.
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use magnitude_chat::{ChatError, output::JournalError};
@@ -11,6 +12,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use utoipa::ToSchema;
 
 static NEXT_HTTP_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_http_request_id() -> String {
+    format!(
+        "req_icn_{}",
+        NEXT_HTTP_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 /// Why a served model could not be bound, as the model source reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,6 +170,23 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, INVALID, "invalid_request", false, message.into())
     }
 
+    /// The error for a JSON body axum refused: a body past the router's limit
+    /// keeps its own [`StatusCode::PAYLOAD_TOO_LARGE`], while malformed or
+    /// mistyped JSON is the client's invalid request.
+    pub fn from_json_rejection(error: JsonRejection) -> Self {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            Self::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                INVALID,
+                "request_too_large",
+                false,
+                error.body_text(),
+            )
+        } else {
+            Self::invalid(error.body_text())
+        }
+    }
+
     pub fn server(message: impl Into<String>) -> Self {
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -169,6 +194,20 @@ impl ApiError {
             "backend_error",
             true,
             message.into(),
+        )
+    }
+
+    /// The transient overload refusal: the same classification the engine's
+    /// exhausted request capacity reports (`RequestError::Overloaded`), so a
+    /// request shed before it reaches the engine is retried exactly like one
+    /// the engine itself refused.
+    pub fn overloaded() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            SERVER,
+            "overloaded",
+            true,
+            TRANSIENT_UNAVAILABLE.into(),
         )
     }
 
@@ -205,10 +244,7 @@ impl ApiError {
         if transient {
             insert_retry_after(&mut response);
         }
-        let request_id = format!(
-            "req_icn_{}",
-            NEXT_HTTP_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
-        );
+        let request_id = next_http_request_id();
         if let Ok(value) = request_id.parse() {
             response.headers_mut().insert("x-request-id", value);
         }

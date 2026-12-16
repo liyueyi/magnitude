@@ -184,7 +184,7 @@ pub mod memory {
         enter_no_blocking_allocation,
     };
 }
-pub use seismic_runtime::probes::{carry as carry_probe_results, is_probe_invocation, probe_misses, probe_runs, serve_probe_if_asked, KeptProbe, ProbeFailure, ProbeRun, NAMESPACE as PROBE_NAMESPACE, PROBE_COMMAND, PROBE_LIMIT};
+pub use seismic_runtime::probes::{carry as carry_probe_results, has_unrun as has_unrun_probes, is_probe_invocation, probe_misses, probe_runs, serve_probe_if_asked, KeptProbe, ProbeFailure, ProbeRun, NAMESPACE as PROBE_NAMESPACE, PROBE_COMMAND, PROBE_LIMIT};
 /// What a native declaration reads of the device it runs on, `device.NAME`,
 /// and how each backend establishes it.
 pub use seismic_lang::device;
@@ -474,8 +474,9 @@ pub use seismic_discovery::{
     unplaced_processors, volume_available, volume_identity, ColdPages, Core, Counted,
     DiscoveryError, FormFactor, HardwareIdentity, Harm, HostNode, HostSample, Inventory, Lag,
     MemoryLimits, MemoryNode, ObservationError, OwnReclaimed, PciLocation, PressureEvents,
-    PressureLevel, PressureWaker, ProcessPlacement, Processors, RuntimeStatus, Sample, Status,
-    StoreMemoryLimit, Supply, SystemIdentity, Wake, WiredFigures, WiredLimit,
+    PressureLevel, PressureWaker, ProcessPlacement, Processors, PsiStallUs, RuntimeStatus, Sample,
+    Status, StoreMemoryLimit, Supply, SystemIdentity, Wake, WiredFigures, WiredLimit,
+    PSI_FULL_CRITICAL_PCT,
 };
 pub use seismic_lang::forms::MetalPacking;
 /// The threads this process may run at once (`seismic-threads`): its share
@@ -494,8 +495,9 @@ pub use seismic_runtime::native::{
 };
 pub use seismic_topology::{
     discrete_host_aperture_reserve, discrete_host_aperture_usable, mirrors_upload_to_device,
-    vulkan_non_device_local_submit_reserve, wddm_non_local_headroom, wddm_non_local_reserve,
-    wddm_non_local_room, AccessPath, AccessPathId, AllocationLimit, Availability, CacheSize,
+    unified_multi_heap_device_local_reserve, vulkan_non_device_local_submit_reserve,
+    wddm_non_local_headroom, wddm_non_local_reserve, wddm_non_local_room, AccessPath,
+    AccessPathId, AllocationLimit, Availability, CacheSize,
     Contract, DeviceMemory, DeviceTopology, Diagnostic, DiagnosticSource, DrmMemory, Executor,
     ExecutorId, ExecutorKind, ExecutorSelector, Grant, GrantKind, Host, HostReads, Identity,
     InterconnectKind, Kind, KindId, KindMemory, Limits, NativeKind, PhysicalDevice,
@@ -941,6 +943,12 @@ impl Device {
     /// discrete device; `None` on non-WDDM or unified devices.
     pub fn device_local_headroom(&self) -> Option<DeviceLocalHeadroom> {
         self.inner.device_local_headroom()
+    }
+    /// Live read-only Vulkan heap headroom (`left`, `device_local_left`,
+    /// `max_block_left`) on a unified Vulkan device, for per-block elastic
+    /// bank growth guards; `None` on discrete or non-Vulkan devices.
+    pub fn unified_heap_headroom(&self) -> Option<memory::Grant> {
+        self.inner.unified_heap_headroom()
     }
     /// Configured RAM/VRAM limits active on the inventory this device was opened from.
     pub fn memory_limits(&self) -> &Arc<MemoryLimits> {
@@ -1701,6 +1709,13 @@ impl Timeline<timeline::Parks> {
     /// The device's loss where it cannot say.
     pub fn reached(&self, value: u64) -> Result<bool, ExecutionError> {
         self.host.reached(value)
+    }
+
+    /// Wait at most `timeout` for the device to reach the park or publication
+    /// that took `value`, after which every device write before it is visible
+    /// to the host; whether it did, or the device's loss where it cannot say.
+    pub fn wait(&self, value: u64, timeout: std::time::Duration) -> Result<bool, ExecutionError> {
+        self.host.wait(value, timeout)
     }
 
     /// The value the device has raised the timeline to; the device's loss

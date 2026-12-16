@@ -1955,6 +1955,7 @@ pub fn model_geometry_from_load(
             }
             WeightKind::Router
             | WeightKind::RouterSelectionBias
+            | WeightKind::RouterMediaSelectionBias
             | WeightKind::ExpertOutputNorm
             | WeightKind::ExpertScale => {
                 extra_replicated_bytes = extra_replicated_bytes.saturating_add(resident_bytes);
@@ -4114,10 +4115,12 @@ mod tests {
                         own: None,
                     },
                     evicted_anon: 0,
+                    swap_used: 0,
                     own_reclaimed: None,
                     wired: None,
                     harm: None,
                     pressure: Some(seismic::PressureLevel::Normal),
+                    psi_stall_us: None,
                     lag: seismic::Lag {
                         release: std::time::Duration::ZERO,
                         growth: std::time::Duration::ZERO,
@@ -4360,10 +4363,12 @@ mod tests {
             counted: seismic::Counted { at, lag: at_once },
             cold: seismic::ColdPages::default(),
             evicted_anon: 0,
+            swap_used: 0,
             own_reclaimed: Some(seismic::OwnReclaimed::NONE),
             wired: None,
             harm: Some(seismic::Harm { machine: 0, own: 0 }),
             pressure: Some(seismic::PressureLevel::Normal),
+            psi_stall_us: None,
             lag: seismic::Lag {
                 release: at_once,
                 growth: at_once,
@@ -4884,10 +4889,12 @@ mod tests {
                     },
                     cold: seismic::ColdPages::default(),
                     evicted_anon: 0,
+                    swap_used: 0,
                     own_reclaimed: None,
                     wired: None,
                     harm: None,
                     pressure: Some(seismic::PressureLevel::Normal),
+                    psi_stall_us: None,
                     lag: seismic::Lag {
                         release: std::time::Duration::ZERO,
                         growth: std::time::Duration::ZERO,
@@ -5006,13 +5013,14 @@ mod tests {
         const GIB: u64 = 1 << 30;
 
         // Issue #453 regression: 2x 8 GB GPUs (`devices set auto`) running a
-        // streamed MoE collapsed to `P = 1` (empty `group_links`, e.g.
-        // `Qwen4-35B-A3B` with `PerLayerEmbedding`). Even when live VRAM minus
-        // overhead cannot hold full-context KV + bank floor simultaneously in
-        // `solve_placement`, once `plan_execution` succeeds on GPU 0 the
-        // synthetic single-device fallback MUST include `min_streamed_bank_bytes`
-        // + `streamed_overhead_delta_bytes` so `solve_placement` never fails
-        // with `no feasible placement found across 2/1 candidate(s)`.
+        // streamed MoE collapsed to `P = 1` (empty `group_links`, e.g. a model
+        // gated off multi-GPU or with unavailable peer links). Even when live
+        // VRAM minus overhead cannot hold full-context KV + bank floor
+        // simultaneously in `solve_placement`, once `plan_execution` succeeds
+        // on GPU 0 the synthetic single-device fallback MUST include
+        // `min_streamed_bank_bytes` + `streamed_overhead_delta_bytes` so
+        // `solve_placement` never fails with
+        // `no feasible placement found across 2/1 candidate(s)`.
         let mut model = ModelGeometry::dense(2048, 0, 2, 16, 40, 248_320, 0.5625, 256);
         model.head_dim = Some(256);
         model.moe_shared_intermediate = 512;
