@@ -4515,6 +4515,7 @@ dependencies = [
 name = "seismic-native-target"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "seismic-ir",
  "seismic-lang",
  "seismic-threads",
