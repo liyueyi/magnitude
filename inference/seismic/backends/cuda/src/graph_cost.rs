@@ -549,7 +549,7 @@ fn measure(device: &Device, programs: &CudaPtxPrograms) -> Result<GraphCost, Exe
             let (graph, launch) = terms(single, chained)?;
             Ok(GraphCost::Pooled { graph, launch, granule })
         }
-        Err(reason) if holdings.device_level() => {
+        Err(reason) if holdings.device_level() && device.memory_is_host() => {
             // Only the whole device's holding is readable (no NVML), and on
             // a device whose memory is the host's that reading moves with the
             // system itself, so a slope that does not repeat is unmeasurable
