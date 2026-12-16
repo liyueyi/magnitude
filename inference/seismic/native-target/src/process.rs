@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 #[derive(Debug)]
 pub struct DriverMemory {
     /// What the device's context holds from its creation.
-    context: u64,
+    context: Option<u64>,
     /// What the backend's allocations on the device hold now.
     allocated: AtomicU64,
 }
@@ -41,8 +41,8 @@ impl DriverMemory {
     }
 
     /// What the driver holds for the process on the device now.
-    pub fn held_bytes(&self) -> u64 {
-        self.context + self.allocated.load(Ordering::Relaxed)
+    pub fn held_bytes(&self) -> Option<u64> {
+        self.context.map(|context| context + self.allocated.load(Ordering::Relaxed))
     }
 }
 
@@ -59,7 +59,7 @@ static OPENING: Mutex<()> = Mutex::new(());
 /// counted once.
 pub fn count_driver_memory<E>(
     key: u128,
-    context: impl FnOnce() -> Result<u64, E>,
+    context: impl FnOnce() -> Result<Option<u64>, E>,
 ) -> Result<Arc<DriverMemory>, E> {
     let _opening = OPENING.lock().expect("no opening panics while counted");
     let live = DRIVER_MEMORY
@@ -87,14 +87,13 @@ pub fn count_driver_memory<E>(
 /// Linux, where it is outside the resident set; macOS charges a device's
 /// memory to the footprint itself.
 #[cfg(target_os = "linux")]
-fn driver_bytes() -> u64 {
+fn driver_bytes() -> Option<u64> {
     DRIVER_MEMORY
         .read()
         .expect("the driver memory accounts' lock is never poisoned")
         .iter()
         .filter_map(|(_, account)| account.upgrade())
-        .map(|account| account.held_bytes())
-        .sum()
+        .try_fold(0u64, |sum, account| Some(sum + account.held_bytes()?))
 }
 
 /// One reading of the process's memory. A part the system does not report
@@ -246,7 +245,7 @@ impl ProcessMemory {
             Self {
                 footprint_bytes: linux::footprint_of(&status, driver),
                 malloc_live_bytes: linux::malloc_live_bytes(),
-                graphics_bytes: Some(driver),
+                graphics_bytes: driver,
                 mapped_bytes: linux::field_bytes(&status, "RssFile:"),
             }
         }
@@ -282,8 +281,8 @@ mod linux {
     }
 
     /// The footprint in `status`, with what drivers hold, `driver`.
-    pub(super) fn footprint_of(status: &str, driver: u64) -> Option<u64> {
-        Some(field_bytes(status, "RssAnon:")? + field_bytes(status, "RssShmem:")? + driver)
+    pub(super) fn footprint_of(status: &str, driver: Option<u64>) -> Option<u64> {
+        Some(field_bytes(status, "RssAnon:")? + field_bytes(status, "RssShmem:")? + driver?)
     }
 
     /// A field of `/proc/self/status` the kernel states in kibibytes.
@@ -594,7 +593,7 @@ pub fn host_footprint(process: ProcessId) -> ProcessFootprint {
     let bytes = macos::phys_footprint(process.0);
     #[cfg(target_os = "linux")]
     let bytes = {
-        let driver = if process == ProcessId::current() { driver_bytes() } else { 0 };
+        let driver = if process == ProcessId::current() { driver_bytes() } else { Some(0) };
         std::fs::read_to_string(format!("/proc/{}/status", process.0))
             .ok()
             .and_then(|status| linux::footprint_of(&status, driver))
@@ -664,9 +663,9 @@ mod tests {
         let _measuring = MEASURING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let key = u128::from_le_bytes(*b"driver-memory-01");
         let measured = AtomicU64::new(0);
-        let measure = || -> Result<u64, ()> {
+        let measure = || -> Result<Option<u64>, ()> {
             measured.fetch_add(1, Ordering::SeqCst);
-            Ok(100)
+            Ok(Some(100))
         };
         let first = count_driver_memory(key, measure).unwrap();
         let second = count_driver_memory(key, measure).unwrap();
@@ -675,16 +674,16 @@ mod tests {
         first.allocated(30);
         second.allocated(12);
         second.freed(30);
-        assert_eq!(first.held_bytes(), 112);
+        assert_eq!(first.held_bytes(), Some(112));
         #[cfg(target_os = "linux")]
-        assert!(driver_bytes() >= 112);
+        assert!(driver_bytes().is_some_and(|bytes| bytes >= 112));
         drop((first, second));
         let again = count_driver_memory(key, measure).unwrap();
         assert_eq!(measured.load(Ordering::SeqCst), 2);
-        assert_eq!(again.held_bytes(), 100);
+        assert_eq!(again.held_bytes(), Some(100));
         // A device whose context cannot be measured is not counted.
         let other = u128::from_le_bytes(*b"driver-memory-02");
-        assert_eq!(count_driver_memory(other, || Err::<u64, _>("unlisted")).unwrap_err(), "unlisted");
+        assert_eq!(count_driver_memory(other, || Err::<Option<u64>, _>("unlisted")).unwrap_err(), "unlisted");
     }
 
     #[cfg(target_os = "linux")]
