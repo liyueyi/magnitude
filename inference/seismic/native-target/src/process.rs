@@ -688,6 +688,19 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn an_unobserved_context_does_not_become_zero_driver_memory() {
+        let _measuring = MEASURING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = u128::from_le_bytes(*b"driver-memory-04");
+        let account = count_driver_memory(key, || Ok::<Option<u64>, ()>(None)).unwrap();
+        account.allocated(64);
+        assert_eq!(account.held_bytes(), None);
+        assert_eq!(driver_bytes(), None);
+        drop(account);
+        assert_eq!(driver_bytes(), Some(0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn host_footprint_of_current_process_includes_driver_memory() {
         let _measuring = MEASURING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let ProcessFootprint::Observed(before) = host_footprint(ProcessId::current()) else {
@@ -695,7 +708,7 @@ mod tests {
         };
         let key = u128::from_le_bytes(*b"driver-memory-03");
         let added = 16 << 20;
-        let account = count_driver_memory(key, || Ok::<u64, ()>(added)).unwrap();
+        let account = count_driver_memory(key, || Ok::<Option<u64>, ()>(Some(added))).unwrap();
         let ProcessFootprint::Observed(during) = host_footprint(ProcessId::current()) else {
             panic!("Linux /proc/self/status reports current host footprint");
         };
