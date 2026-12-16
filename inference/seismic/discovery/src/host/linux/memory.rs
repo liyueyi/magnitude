@@ -715,3 +715,19 @@ pub(super) fn parse_bytes(path: &Path, value: &str) -> u64 {
         .parse::<u64>()
         .unwrap_or_else(|_| panic!("invariant violated: {} contains {value:?}", path.display()))
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::refault_count;
+
+    #[test]
+    fn refault_counts_keep_missing_own_counter_unobserved() {
+        assert_eq!(refault_count(""), None);
+        assert_eq!(
+            refault_count("workingset_refault_anon 7\nworkingset_refault_file 5\n"),
+            Some(12)
+        );
+        assert_eq!(refault_count("workingset_refault 9\n"), Some(9));
+    }
+}
