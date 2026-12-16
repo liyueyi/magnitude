@@ -465,8 +465,8 @@ pub enum WiredLimit {
 /// The machine's harm: programs bringing back what the OS reclaimed from
 /// them, cumulative and never decreasing (an OS count narrower than 64 bits
 /// is widened across its wraps), and this process's share of the same
-/// events in the same unit, so its own paging never reads as another
-/// program's. One count of each OS:
+/// events in the same unit where the OS can isolate it; `None` means no
+/// process-specific count is available, not that its count is zero. One count of each OS:
 /// - macOS: pages decompressed and swapped in, the machine's
 ///   (`HOST_VM_INFO64`'s `decompressions + swapins`) and the task's
 ///   (`task_vm_info`'s `decompressions` plus its `ledger_swapins` bytes in
@@ -486,7 +486,7 @@ pub enum WiredLimit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Harm {
     pub machine: u64,
-    pub own: u64,
+    pub own: Option<u64>,
 }
 
 /// The OS's memory pressure level now.
