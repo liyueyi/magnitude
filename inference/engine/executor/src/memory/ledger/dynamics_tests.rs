@@ -41,6 +41,17 @@ struct Snapshot {
     own: u64,
 }
 
+/// How the scripted OS counts refaults: this process's share of the
+/// machine's (a dedicated Linux cgroup, macOS), the machine's alone (a Linux
+/// cgroup shared with other processes or under cgroup v1, as on Jetson), or
+/// none (Windows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refaults {
+    Own,
+    Machine,
+    None,
+}
+
 /// The scripted OS: one store of `total` bytes. Where it has a wired
 /// ceiling it is unified Metal's macOS, which counts none of the process's
 /// cold pages; otherwise a Linux host whose cgroup is the process's alone,
@@ -91,10 +102,8 @@ struct Os {
     /// Cumulative pages others brought back, and the process's own.
     harm: u64,
     own_paging: u64,
-    /// Whether the OS counts the process's share of the machine's harm:
-    /// none where it does not (a cgroup shared with other processes), so no
-    /// harm is read at all.
-    counts_own: bool,
+    /// How the OS counts the machine's refaults ([`Refaults`]).
+    counts: Refaults,
     pressure: seismic::PressureLevel,
     /// Whether the OS reports a pressure level.
     reports_pressure: bool,
@@ -131,7 +140,7 @@ impl Os {
             wiring: Vec::new(),
             harm: 0,
             own_paging: 0,
-            counts_own: true,
+            counts: Refaults::Own,
             pressure: seismic::PressureLevel::Normal,
             reports_pressure: true,
             wired: None,
@@ -247,7 +256,11 @@ impl Os {
                 wire_count: wire_count.expect("a wired store's snapshot counts its wire count"),
                 at: snapshot.at,
             }),
-            harm: self.counts_own.then_some(seismic::Harm { machine: snapshot.machine, own: snapshot.own }),
+            harm: match self.counts {
+                Refaults::Own => Some(seismic::Harm { machine: snapshot.machine, own: Some(snapshot.own) }),
+                Refaults::Machine => Some(seismic::Harm { machine: snapshot.machine, own: None }),
+                Refaults::None => None,
+            },
             pressure: self.reports_pressure.then_some(self.pressure),
             psi_stall_us: None,
             lag: self.lag,
@@ -799,18 +812,19 @@ fn a_cgroups_growth_shows_after_its_flush() {
     }
 }
 
-/// Where the OS counts no share of the process's paging (a cgroup shared
-/// with other processes: no harm read), neither harm nor others' cold
-/// pages can be judged: no growth step or boundary is ever set, the cold
-/// pages are never supply, and growth is bounded by the supply alone. The OS
-/// still reports its pressure, so clean cache is supply. Beside the load's 20 GB the bank takes the 7 GB free above the target
-/// and the 4 GB of clean cache, 11 GB, at the first reading after the load,
-/// and holds them; the OS compresses none of others' cold pages, and others
-/// bringing pages back moves nothing.
+/// Where the OS counts the machine's refaults but no share of the process's
+/// (a Linux cgroup shared with other processes or under cgroup v1, as on a
+/// Jetson: `own: None`), neither harm nor others' cold pages can be judged:
+/// no growth step or boundary is ever set, the cold pages are never supply,
+/// and growth is bounded by the supply alone. The OS still reports its
+/// pressure, so clean cache is supply. Beside the load's 20 GB the bank takes
+/// the 7 GB free above the target and the 4 GB of clean cache, 11 GB, at the
+/// first reading after the load, and holds them; the OS compresses none of
+/// others' cold pages, and others bringing pages back moves nothing.
 #[test]
 fn without_harm_growth_is_bounded_by_the_supply_alone() {
     let mut os = Os::new();
-    os.counts_own = false;
+    os.counts = Refaults::Machine;
     let mut machine = Machine::load(os, 20 * GB, 0);
     machine.step(100);
     assert_eq!(machine.ledger.estimate().supply(), 11 * GB as i64, "free above the target and clean cache, no cold pages");
@@ -829,15 +843,17 @@ fn without_harm_growth_is_bounded_by_the_supply_alone() {
     assert!(machine.ledger.shortage(&std::collections::BTreeSet::new()).is_none() && machine.ledger.standing().is_none(), "nothing stands");
 }
 
-/// Issue #418: in a shared Linux cgroup without PSI (`harm: None`,
-/// `pressure: None`), clean unmapped file cache (`clean_cache`) remains supply
-/// rather than collapsing to 0 (so freshly read GGUF page cache never starves
-/// loads or host tiers), while anonymous `cold_reclaimable` remains excluded
-/// (`cold_supply == 0`) because others' refaults cannot be isolated.
+/// Issue #418: in a shared Linux cgroup without PSI (`harm: Some { own:
+/// None }`, `pressure: None`), clean unmapped file cache (`clean_cache`)
+/// remains supply rather than collapsing to 0 (so freshly read GGUF page
+/// cache never starves loads or host tiers), while anonymous
+/// `cold_reclaimable` remains excluded (`cold_supply == 0`) because others'
+/// refaults cannot be isolated.
 #[test]
 fn shared_cgroup_without_psi_retains_clean_cache_supply_while_excluding_cold() {
     let mut os = Os::new();
-    (os.counts_own, os.reports_pressure) = (false, false);
+    os.counts = Refaults::Machine;
+    os.reports_pressure = false;
     let mut machine = Machine::load(os, 20 * GB, 0);
     machine.step(100);
     // 7 GB free above target + 4 GB clean file cache = 11 GB (8 GB cold excluded).
@@ -1269,30 +1285,32 @@ fn macos_desktop_load_and_background_app_dynamics() {
     drop(floor_weights);
 }
 
-/// Real Linux desktop dynamics (both shared cgroup `harm == None` with PSI and
-/// post-load pageable CPU weights with `own_cold == None`):
+/// Real Linux desktop dynamics (a shared cgroup counting the machine's
+/// refaults alone, with PSI, and post-load pageable CPU weights with
+/// `own_cold == None`):
 /// 1. Retaining CPU weights (`Pageable`, `wired == 0`) keeps remaining machine
 ///    `cold_reclaimable` intact rather than triggering a false post-load
 ///    `FloorShort` cliff.
-/// 2. With `harm == None` + `pressure = Warn` + initial PSI event, standing
-///    `Warn` yields past 1 s dwell even when PSI rate-limiting emits no second event.
+/// 2. With the machine's refaults alone + `pressure = Warn` + initial PSI
+///    event, the event fires at once; standing `Warn` never yields without
+///    refault or eviction growth, and yields past 1 s dwell of refault growth
+///    even when PSI rate-limiting emits no second event.
 #[test]
 fn linux_desktop_post_load_cold_supply_and_standing_psi() {
-    // Part 1: dedicated Linux cgroup (`counts_own = true`) retains cold_reclaimable
+    // Part 1: dedicated Linux cgroup (`Refaults::Own`) retains cold_reclaimable
     // immediately on load and after 20 GB pageable CPU weights are allocated.
     let mut os = Os::new();
-    os.counts_own = true;
+    os.counts = Refaults::Own;
     os.hot = 20 * GB;
     os.cold = 16 * GB; // 8 GB cold_reclaimable
     os.cache = 4 * GB;
     let machine = Machine::start(os, 20 * GB, GB, false);
     assert!(machine.ledger.estimate().free() >= 10 * GB, "post-load CPU model keeps cold supply ({})", machine.ledger.estimate().free());
 
-    // Part 2: shared cgroup (`counts_own = false`, harm == None) with PSI Warn
-    // fires on initial PSI event and steps down smoothly past 1 s dwell even
-    // when PSI rate-limiting emits no second edge event.
+    // Part 2: shared cgroup (`Refaults::Machine`) with PSI Warn fires on the
+    // initial PSI event.
     let mut shared_os = Os::new();
-    shared_os.counts_own = false;
+    shared_os.counts = Refaults::Machine;
     let mut machine = filled(shared_os, 0);
     machine.os.pressure = seismic::PressureLevel::Warn;
     machine.ledger.pressure_event();
@@ -1302,10 +1320,26 @@ fn linux_desktop_post_load_cold_supply_and_standing_psi() {
     let after_event = machine.bank_bytes();
     assert_eq!(after_event, 11 * GB - GRANULE);
 
-    // Standing Warn with 0 new events steps down 1 more block past 1s dwell.
-    machine.tick(1100);
-    machine.read();
-    let shortage = machine.ledger.shortage(&std::collections::BTreeSet::new()).expect("standing Warn yields past 1s dwell");
+    // Standing Warn with 0 new events and no refault or eviction growth never
+    // steps down, however long it stands.
+    for _ in 0..3 {
+        machine.tick(1100);
+        machine.read();
+        assert!(
+            machine.ledger.shortage(&std::collections::BTreeSet::new()).is_none(),
+            "standing Warn without refault growth never yields"
+        );
+    }
+    assert_eq!(machine.bank_bytes(), after_event);
+
+    // The machine's refaults growing at every reading through the dwell step
+    // down 1 more block, with still no second edge event.
+    for _ in 0..2 {
+        machine.os.harm += 4096;
+        machine.tick(1100);
+        machine.read();
+    }
+    let shortage = machine.ledger.shortage(&std::collections::BTreeSet::new()).expect("standing Warn yields past 1s dwell of refault growth");
     assert_eq!(shortage.cause, shortage::Cause::Pressure(seismic::PressureLevel::Warn));
     machine.follow();
     assert_eq!(machine.bank_bytes(), after_event - GRANULE);
@@ -1318,7 +1352,7 @@ fn linux_desktop_post_load_cold_supply_and_standing_psi() {
 #[test]
 fn windows_level_triggered_pressure_yields_smoothly_until_relief() {
     let mut os = Os::new();
-    os.counts_own = false;
+    os.counts = Refaults::None;
     os.cold = 0; // Windows trims to standby (`cache`), cold_reclaimable == 0
     let mut machine = filled(os, 0);
     let full_bank = machine.bank_bytes();
@@ -1663,7 +1697,7 @@ fn issue_614_macos_unwired_residency_reconciles_cold_compression_and_wired_grant
             wire_count: iogpu_wired,
             at,
         }),
-        harm: Some(seismic::Harm { machine: 0, own: 0 }),
+        harm: Some(seismic::Harm { machine: 0, own: Some(0) }),
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },

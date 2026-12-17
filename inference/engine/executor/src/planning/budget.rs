@@ -1815,7 +1815,7 @@ mod elastic_bank_budget_tests {
             swap_used: 0,
             own_reclaimed: None,
             wired: None,
-            harm: Some(seismic::Harm { machine: 0, own: 0 }),
+            harm: Some(seismic::Harm { machine: 0, own: Some(0) }),
             pressure: Some(seismic::PressureLevel::Normal),
             psi_stall_us: None,
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },

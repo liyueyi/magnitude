@@ -1047,8 +1047,9 @@ fn the_host_sample_reads_within_the_machine() {
     if let Some(wired) = sample.wired {
         assert!(wired.wire_count > 0 && wired.wire_count < sample.total);
     }
-    let harm = sample.harm.expect("macOS counts the task's own paging");
-    assert!(harm.own <= harm.machine);
+    let harm = sample.harm.expect("macOS counts the machine's paging");
+    let own = harm.own.expect("macOS counts the task's own paging");
+    assert!(own <= harm.machine);
     assert!(
         sample
             .own_reclaimed

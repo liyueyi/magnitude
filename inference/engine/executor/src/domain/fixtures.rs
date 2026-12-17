@@ -163,7 +163,7 @@ impl StillHost {
         first.sample.host.lag = NO_LAG;
         first.sample.host.counted.lag = std::time::Duration::ZERO;
         if first.sample.host.harm.is_some() {
-            first.sample.host.harm = Some(seismic::Harm { machine: 0, own: 0 });
+            first.sample.host.harm = Some(seismic::Harm { machine: 0, own: Some(0) });
         }
         if first.sample.host.own_reclaimed.is_some() {
             first.sample.host.own_reclaimed = Some(seismic::OwnReclaimed::NONE);

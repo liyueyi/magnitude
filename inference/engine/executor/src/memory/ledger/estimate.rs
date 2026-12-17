@@ -2021,9 +2021,13 @@ impl Estimate {
     /// resident/unwired pages and compressed-store occupancy via the
     /// single-owner conservation laws [`reconcile_own_residency`] and
     /// [`reconcile_unobserved_cold_supply`], shared across live wired headroom
-    /// and `magnitude hardware` physical free reporting (#614).
+    /// and `magnitude hardware` physical free reporting (#614). Applied where
+    /// the OS counts this process's share of the machine's harm but none of
+    /// its cold pages (macOS); where it counts both (a dedicated Linux cgroup),
+    /// the machine's refaults alone (a shared or v1 Linux cgroup) or nothing,
+    /// the figure stays as read.
     fn reconciled_cold_supply(&self, host: &seismic::HostSample, total_bytes: u64, immediate_free: i128) -> u64 {
-        if host.cold.own.is_some() || host.harm.is_none() || self.is_unwired_unified_host() {
+        if host.cold.own.is_some() || host.harm.is_none_or(|harm| harm.own.is_none()) || self.is_unwired_unified_host() {
             return host.supply.cold_reclaimable;
         }
         let immediate_used = u64::try_from((i128::from(total_bytes) - immediate_free).max(0)).unwrap_or(0);
@@ -2745,13 +2749,16 @@ impl State {
     }
 
     /// The cold pages of `reading` that are supply (§4.2): available from
-    /// reading #1 whenever host paging is monitored (`harm.is_some()`, e.g.
-    /// macOS and dedicated Linux cgroups) so model opens never fail while
-    /// gigabytes of cold app pages can be compressed/swapped. Left out (`0`)
-    /// when `harm.is_none()` (shared multi-tenant Linux cgroup where other
-    /// processes' inactive anon cannot be isolated) or on unwired unified GPU
-    /// host stores (`StoreReserveKind::UnwiredUnified`), where pushing
-    /// anonymous pages to swap triggers Linux TTM / WDDM swap-out hangs (#492).
+    /// reading #1 whenever the OS counts this process's share of host paging
+    /// harm (`harm.own`, e.g. macOS and dedicated Linux cgroups), so the harm
+    /// of reclaiming them is judged and bounds B, and model opens never fail
+    /// while gigabytes of cold app pages can be compressed/swapped. Left out
+    /// (`0`) where it counts the machine's refaults alone or nothing (`own`
+    /// or `harm` is `None`: a shared multi-tenant or v1 Linux cgroup, where
+    /// other processes' inactive anon cannot be isolated, or Windows) or on
+    /// unwired unified GPU host stores (`StoreReserveKind::UnwiredUnified`),
+    /// where pushing anonymous pages to swap triggers Linux TTM / WDDM
+    /// swap-out hangs (#492).
     /// Where the OS isolates the process's own cold pages (`own_cold = Some`),
     /// others' alone; where it does not (`own_cold = None`), delegate to
     /// [`reconcile_unobserved_cold_supply`] so our own unwired/lapsed resident
@@ -2768,7 +2775,7 @@ impl State {
         let Some(paging) = reading.paging() else {
             return figures.cold_reclaimable;
         };
-        if paging.harm.is_none() || reading.reserve_policy_spec(u64::MAX).is_unwired_unified() {
+        if paging.harm.is_none_or(|harm| harm.own.is_none()) || reading.reserve_policy_spec(u64::MAX).is_unwired_unified() {
             return 0;
         }
         let max_others_resident = immediate_used.saturating_sub(resident.saturating_add(stored));

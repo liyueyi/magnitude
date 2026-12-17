@@ -492,7 +492,8 @@ pub enum WiredLimit {
 /// them, cumulative and never decreasing (an OS count narrower than 64 bits
 /// is widened across its wraps), and this process's share of the same
 /// events in the same unit where the OS can isolate it; `None` means no
-/// process-specific count is available, not that its count is zero. One count of each OS:
+/// process-specific count is available, not that its count is zero. One
+/// count of each OS:
 /// - macOS: pages decompressed and swapped in, the machine's
 ///   (`HOST_VM_INFO64`'s `decompressions + swapins`) and the task's
 ///   (`task_vm_info`'s `decompressions` plus its `ledger_swapins` bytes in
@@ -504,8 +505,8 @@ pub enum WiredLimit {
 ///   process, so a cgroup's counts are this process's only where the
 ///   cgroup has a memory controller, lists this process alone and has no
 ///   descendant; in a cgroup shared with any other process, an ancestor's,
-///   or without a cgroup v2 memory controller, there is no share, and no
-///   harm.
+///   or under cgroup v1 alone, there is no share (`own` is `None`) and the
+///   machine's count alone is reported; without `/proc/vmstat`, neither.
 /// - Windows: none. Windows has no unprivileged counter that separates
 ///   reclaimed-page refaults from cold file, DLL, or memory-mapped reads
 ///   (`\Memory\Page Reads/sec` and `HardFaultCount` count all hard faults).

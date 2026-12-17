@@ -27,7 +27,7 @@ pub fn m4_pro() -> HostSample {
         swap_used: 0,
         own_reclaimed: Some(OwnReclaimed::NONE),
         wired: Some(WiredFigures { limit: WiredLimit::OsDefault, wire_count: 1_795_801_088, at }),
-        harm: Some(Harm { machine: 15_802_606, own: 0 }),
+        harm: Some(Harm { machine: 15_802_606, own: Some(0) }),
         pressure: Some(PressureLevel::Normal),
         psi_stall_us: None,
         lag: Lag { release: Duration::ZERO, growth: Duration::ZERO },
@@ -48,6 +48,6 @@ mod tests {
         assert!(sample.supply.total() <= sample.total);
         assert!(sample.wired.unwrap().wire_count < sample.total);
         let harm = sample.harm.unwrap();
-        assert!(harm.own <= harm.machine);
+        assert!(harm.own.is_some_and(|own| own <= harm.machine));
     }
 }

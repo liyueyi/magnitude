@@ -423,8 +423,26 @@ fn harm_is_none_without_vmstat() {
     );
     assert_eq!(
         sample(&*machine).harm,
-        Some(super::super::Harm { machine: 70, own: 11 })
+        Some(super::super::Harm { machine: 70, own: Some(11) })
     );
+}
+
+/// Where no cgroup is this process's alone, the machine's refaults are still
+/// counted and its own share is missing, not zero.
+#[test]
+fn harm_counts_the_machine_where_no_cgroup_is_the_processs_own() {
+    let machine = Machine::in_cgroup("machine-harm", "4:memory:/svc\n", V1_MOUNTS);
+    machine.file("/proc/meminfo", MEMINFO);
+    machine.file("/sys/fs/cgroup/memory/svc/cgroup.procs", &format!("{}\n", std::process::id()));
+    machine.file(
+        "/sys/fs/cgroup/memory/svc/memory.stat",
+        "workingset_refault_anon 5\nworkingset_refault_file 6\n",
+    );
+    machine.file(
+        "/proc/vmstat",
+        "workingset_refault_anon 30\nworkingset_refault_file 40\n",
+    );
+    assert_eq!(sample(&*machine).harm, Some(super::super::Harm { machine: 70, own: None }));
 }
 
 /// Where `vm.stat_interval` is missing it is the kernel's default, 1 s:
@@ -723,7 +741,7 @@ fn a_cgroup_of_this_process_alone_counts_its_own_paging_and_cold_pages() {
     let sample = sample(&*machine);
     assert_eq!(
         sample.harm,
-        Some(super::super::Harm { machine: 70, own: 11 })
+        Some(super::super::Harm { machine: 70, own: Some(11) })
     );
     assert_eq!(sample.cold, ColdPages { machine: 0, own: Some(300) });
     assert_eq!(

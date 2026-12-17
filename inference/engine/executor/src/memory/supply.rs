@@ -784,6 +784,11 @@ pub(crate) struct Boundary {
     /// growth triggers standing `Warn` dwell immediately inside a 1 s
     /// `host_statistics64` cache window (#383).
     last_evicted_anon: Option<u64>,
+    /// Latest machine-wide refault count on the live clock (updated every
+    /// reading like `last_evicted_anon`), so where the OS counts no share of
+    /// the process's, the machine's refault growth evidences standing `Warn`
+    /// dwell.
+    last_machine: Option<u64>,
     /// When standing pressure began (or last stepped `cap` downward).
     pressure_at: Option<Instant>,
     /// The level when a pressure event or standing dwell step triggered at this reading.
@@ -956,6 +961,15 @@ impl Boundary {
             .or_else(|| self.last.map(|last| last.evicted_anon))
             .is_some_and(|prev| evicted_anon > prev);
         self.last_evicted_anon = Some(evicted_anon);
+        // Where the OS counts no share of the process's refaults, the machine's
+        // growth is the evidence standing `Warn` requires (a judged OS judges
+        // this process's refaults instead, so there only eviction growth is):
+        // others' refaults then shed at most one block per dwell.
+        let machine_refaults_grew = match paging.harm {
+            Some(seismic::Harm { machine, own: None }) => self.last_machine.is_some_and(|last| machine > last),
+            _ => false,
+        };
+        self.last_machine = paging.harm.map(|harm| harm.machine);
         // Immediate free + clean cache above `scarcity_threshold` means the host
         // can satisfy allocations without swapping/compressing anonymous pages
         // (e.g. Linux PSI firing on clean page-cache reclaim or compaction with
@@ -967,7 +981,7 @@ impl Boundary {
             Some(level) => {
                 let standing_dwell = match level {
                     seismic::PressureLevel::Critical if scarce_free => Some(STANDING_CRITICAL_DWELL),
-                    seismic::PressureLevel::Warn if scarce_free && (paging.harm.is_none() || evicted_anon_grew) => {
+                    seismic::PressureLevel::Warn if scarce_free && (paging.harm.is_none() || evicted_anon_grew || machine_refaults_grew) => {
                         Some(STANDING_WARN_DWELL)
                     }
                     _ => None,
@@ -1022,9 +1036,11 @@ impl Boundary {
             self.cap = Some(cap);
         }
         let pressure_calm = self.level.is_none() || (self.pressed.is_none() && !scarce_free);
-        let Some(harm) = paging.harm else {
-            // No share of the process's is counted: nothing judges harm,
-            // growth or a step; B, where pressure set it, lifts on others' release.
+        // Judged only where the OS counts this process's share of the machine's
+        // refaults: the machine's alone cannot be split into its own and
+        // others', so there nothing judges harm, growth or a step; B, where
+        // pressure set it, lifts on others' release.
+        let Some((machine, own)) = paging.harm.and_then(|harm| harm.own.map(|own| (harm.machine, own))) else {
             self.unjudged = true;
             if pressure_calm {
                 self.raise_on_exogenous_release(held, free, room, evicted_anon, unit, threshold, at);
@@ -1036,8 +1052,8 @@ impl Boundary {
         self.unjudged = false;
         let point = Point {
             at,
-            machine: harm.machine,
-            own: harm.own,
+            machine,
+            own,
             allocated,
             live_allocated,
             held,
@@ -1082,7 +1098,7 @@ impl Boundary {
         // λ_h: the counters' lag, over which a step's harm shows.
         let window = lag;
         let span = at.duration_since(last.at).as_secs_f64();
-        let harmed = harm.machine.saturating_sub(last.machine).saturating_sub(harm.own.saturating_sub(last.own));
+        let harmed = machine.saturating_sub(last.machine).saturating_sub(own.saturating_sub(last.own));
         let harmed_bytes = harmed.saturating_mul(paging.page_bytes);
         let rate_bps = harmed_bytes as f64 / span;
         let scarce = scarce_free;
@@ -1358,6 +1374,7 @@ impl Boundary {
     pub(crate) fn settle_idle(&mut self) {
         self.last = None;
         self.last_evicted_anon = None;
+        self.last_machine = None;
         self.quiet_since = None;
         self.step = None;
         self.thrash = None;
@@ -1426,7 +1443,7 @@ mod tests {
 
     fn obs(at: Instant, reclaim_band: u64, machine: u64, held: u64, free: u64, unit: u64, events: u64, pressure: seismic::PressureLevel) -> Observed {
         let paging = Paging {
-            harm: Some(seismic::Harm { machine, own: 0 }),
+            harm: Some(seismic::Harm { machine, own: Some(0) }),
             page_bytes: 16 * 1024,
             cold: 0,
             own_cold: None,
@@ -1541,9 +1558,13 @@ mod tests {
 
     /// Standing OS pressure under scarcity yields one block per dwell interval
     /// without edge events:
-    /// - `Warn` past 1 s only on level-triggered / unjudged OSes (`harm: None`,
-    ///   e.g. Windows `LowMemoryResourceNotification`), never on judged OSes
-    ///   (macOS/Linux) where standing `Warn` is normal desktop compressor state;
+    /// - `Warn` past 1 s only with harm standing behind it: `Warn` alone on
+    ///   level-triggered OSes (`harm: None`, e.g. Windows
+    ///   `LowMemoryResourceNotification`); eviction or machine refault growth
+    ///   where the OS counts the machine's refaults but no share of the
+    ///   process's (`own: None`, Linux in a shared or v1 cgroup); never on
+    ///   judged OSes (macOS/Linux cgroups) without eviction growth, where
+    ///   standing `Warn` is normal desktop compressor state;
     /// - `Critical` past 250 ms on every OS while `free <= scarcity_threshold`;
     /// - neither fires when immediate `free` exceeds `scarcity_threshold`.
     #[test]
@@ -1580,6 +1601,29 @@ mod tests {
         boundary.observe(unjudged(start + Duration::from_millis(2500), 30 * GB, 4 * GB, seismic::PressureLevel::Critical));
         assert_eq!(boundary.pressed(), None);
         assert_eq!(boundary.cap(), None);
+
+        // Linux in a shared or v1 cgroup (the machine's refaults, no own count):
+        // no growth is judged, standing `Warn` without refault or eviction growth
+        // never drains, and the machine's refaults growing through the dwell yield.
+        let machine_only = |at, machine: u64, pressure| {
+            let mut o = obs(at, 0, machine, 30 * GB, 0, unit, 0, pressure);
+            o.paging.harm = Some(seismic::Harm { machine, own: None });
+            o
+        };
+        let mut shared = Boundary::default();
+        shared.observe(machine_only(start, 0, seismic::PressureLevel::Normal));
+        assert!(shared.admits_growth(), "no own count: no growth is judged");
+        for sec in 1..=3 {
+            shared.observe(machine_only(start + Duration::from_secs(sec), 0, seismic::PressureLevel::Warn));
+            assert_eq!(shared.pressed(), None, "standing Warn without refault growth must not drain (sec {sec})");
+        }
+        assert_eq!(shared.cap(), None);
+        shared.observe(machine_only(start + Duration::from_secs(4), 10, seismic::PressureLevel::Warn));
+        shared.observe(machine_only(start + Duration::from_millis(4300), 20, seismic::PressureLevel::Warn));
+        assert_eq!(shared.pressed(), None);
+        shared.observe(machine_only(start + Duration::from_millis(5400), 30, seismic::PressureLevel::Warn));
+        assert_eq!(shared.pressed(), Some(seismic::PressureLevel::Warn));
+        assert_eq!(shared.cap(), Some(30 * GB - unit));
 
         // Judged OS (macOS / Linux): standing Warn with events == 0 NEVER drains,
         // even for 60s, while Critical under scarcity still yields at 250ms.
@@ -1722,7 +1766,7 @@ mod tests {
         let page = 16 * 1024;
         let obs_with_cold = |at: Instant, machine: u64, held: u64, free: u64, cold: u64| Observed {
             paging: Paging {
-                harm: Some(seismic::Harm { machine, own: 0 }),
+                harm: Some(seismic::Harm { machine, own: Some(0) }),
                 page_bytes: page,
                 cold,
                 own_cold: None,
@@ -1987,7 +2031,7 @@ Node 0, zone   Normal
                         evicted_anon: u64,
                         pressure: seismic::PressureLevel| Observed {
             paging: Paging {
-                harm: Some(seismic::Harm { machine: 0, own: 0 }),
+                harm: Some(seismic::Harm { machine: 0, own: Some(0) }),
                 page_bytes: page,
                 cold: 0,
                 own_cold: None,
@@ -2111,7 +2155,7 @@ Node 0, zone   Normal
 
         let make_obs = |at: Instant, held: u64, free: u64, evicted_anon: u64| Observed {
             paging: Paging {
-                harm: Some(seismic::Harm { machine: 0, own: 0 }),
+                harm: Some(seismic::Harm { machine: 0, own: Some(0) }),
                 page_bytes: page,
                 cold: 0,
                 own_cold: None,
@@ -2173,7 +2217,7 @@ Node 0, zone   Normal
                         swap_used: u64,
                         pressure: seismic::PressureLevel| Observed {
             paging: Paging {
-                harm: Some(seismic::Harm { machine: 0, own: 0 }),
+                harm: Some(seismic::Harm { machine: 0, own: Some(0) }),
                 page_bytes: page,
                 cold: 0,
                 own_cold: None,

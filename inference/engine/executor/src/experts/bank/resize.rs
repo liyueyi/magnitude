@@ -3268,7 +3268,7 @@ mod rise_gate_tests {
                 swap_used: 0,
                 own_reclaimed: None,
                 wired: None,
-                harm: monitored.then_some(seismic::Harm { machine: 0, own: 0 }),
+                harm: monitored.then_some(seismic::Harm { machine: 0, own: Some(0) }),
                 pressure: monitored.then_some(seismic::PressureLevel::Normal),
                 psi_stall_us: None,
                 lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
@@ -3387,7 +3387,7 @@ mod rise_gate_tests {
                 wire_count,
                 at,
             }),
-            harm: Some(seismic::Harm { machine: 0, own: 0 }),
+            harm: Some(seismic::Harm { machine: 0, own: Some(0) }),
             pressure: Some(pressure),
             psi_stall_us: Some(seismic::PsiStallUs {
                 machine_full_us: Some(10_000),
@@ -3945,7 +3945,7 @@ mod rise_gate_tests {
             swap_used: evicted_anon,
             own_reclaimed: None,
             wired: None,
-            harm: Some(seismic::Harm { machine: 0, own: 0 }),
+            harm: Some(seismic::Harm { machine: 0, own: Some(0) }),
             pressure: Some(pressure),
             psi_stall_us: Some(seismic::PsiStallUs {
                 machine_full_us: Some(10_000),

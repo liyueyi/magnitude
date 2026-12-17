@@ -105,7 +105,7 @@ pub(crate) fn host_sample(total: u64, available: u64) -> seismic::HostSample {
         swap_used: 0,
         own_reclaimed: Some(seismic::OwnReclaimed::NONE),
         wired: None,
-        harm: Some(seismic::Harm { machine: 0, own: 0 }),
+        harm: Some(seismic::Harm { machine: 0, own: Some(0) }),
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag: NOW,
@@ -2005,7 +2005,7 @@ fn linux_unified_host_prices_cuda_and_vulkan_grants_without_wired_figures() {
     // swap and trigger TTM hangs, while plain CPU (`DeviceGrant::Host`) still includes
     // monitored `cold_reclaimable` (`120 GB`).
     let mut monitored_gb10 = linux_gb10.clone();
-    monitored_gb10.harm = Some(seismic::Harm { machine: 0, own: 0 });
+    monitored_gb10.harm = Some(seismic::Harm { machine: 0, own: Some(0) });
     let monitored_scope = Ledgers::new();
     let monitored_sample = Sample::scripted(monitored_scope.changes(), monitored_gb10.clone());
     let (monitored_ledgers, monitored_reading) = DeviceLedgers::unified_in(&monitored_scope, shape())
@@ -2141,7 +2141,7 @@ fn a_settled_idle_sleep_opens_a_fresh_baseline_at_the_next_reading() {
     let woken_sample = seismic::HostSample {
         at: wake,
         counted: seismic::Counted { at: wake, lag: LAG },
-        harm: Some(seismic::Harm { machine: 1024, own: 0 }),
+        harm: Some(seismic::Harm { machine: 1024, own: Some(0) }),
         wired: Some(seismic::WiredFigures { limit: seismic::WiredLimit::Set(22 * GB), wire_count: 4 * GB, at: wake }),
         ..host_sample(48 * GB, 20 * GB)
     };
@@ -2159,7 +2159,7 @@ fn a_settled_idle_sleep_opens_a_fresh_baseline_at_the_next_reading() {
     let active_sample = seismic::HostSample {
         at: active,
         counted: seismic::Counted { at: active, lag: LAG },
-        harm: Some(seismic::Harm { machine: 1024, own: 0 }),
+        harm: Some(seismic::Harm { machine: 1024, own: Some(0) }),
         wired: Some(seismic::WiredFigures { limit: seismic::WiredLimit::Set(22 * GB), wire_count: 5 * GB, at: active }),
         ..host_sample(48 * GB, 18 * GB)
     };
@@ -2176,7 +2176,7 @@ fn a_settled_idle_sleep_opens_a_fresh_baseline_at_the_next_reading() {
     let pressured_sample = seismic::HostSample {
         at: pressured_wake,
         counted: seismic::Counted { at: pressured_wake, lag: LAG },
-        harm: Some(seismic::Harm { machine: 1024, own: 0 }),
+        harm: Some(seismic::Harm { machine: 1024, own: Some(0) }),
         wired: Some(seismic::WiredFigures { limit: seismic::WiredLimit::Set(22 * GB), wire_count: 6 * GB, at: pressured_wake }),
         ..host_sample(48 * GB, 15 * GB)
     };
@@ -5504,7 +5504,7 @@ fn wired_metal_admits_in_ram_cold_while_unwired_uma_excludes_swap_cold_reclaimab
             wire_count: 4 * GB,
             at,
         }),
-        harm: Some(seismic::Harm { machine: 0, own: 0 }),
+        harm: Some(seismic::Harm { machine: 0, own: Some(0) }),
         pressure: Some(seismic::PressureLevel::Normal),
         psi_stall_us: None,
         lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
