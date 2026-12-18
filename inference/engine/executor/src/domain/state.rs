@@ -1627,24 +1627,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 )));
             }
         }
-        let bank_whole = self
-            .family
-            .expert_bank()
-            .is_some_and(super::ElasticBank::all_whole_published);
-        let mut capacity = self
-            .chain_capacity()
-            .get()
-            .min(self.execution.load().pass(self.execution.policy().limits()).get());
-        // When an elastic bank already holds every expert in its home slots
-        // (`all_whole_published`, `RunStage::Resident`), there are zero
-        // streaming misses to amortize across chained chunks: run 1-place
-        // `RunStage::Resident` prefill (`capacity = 1`) exactly like a wholly
-        // resident `PlanForm::Whole` load, avoiding multi-place `GroupBuffers`,
-        // `merged.experts`, and `OnceStage::Pass` overhead that would otherwise
-        // crowd out KV cache and evict the whole bank on tight VRAM/RAM.
-        if bank_whole {
-            capacity = 1;
-        }
+        let mut capacity = self.prompt_group_places().get();
         if let Some(cap) = max_places {
             capacity = capacity.min(cap.max(1));
         }
@@ -1689,7 +1672,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             && self.idle_class.held_places().is_some()
             && self.idle_class.held_arena_bytes() < needed_1place_arena
         {
+            let t_idle = std::time::Instant::now();
+            let idle_bytes = self.idle_class.bytes();
             let _ = self.release_idle_class_now();
+            tracing::debug!(
+                idle_bytes,
+                needed_1place_arena,
+                ms = format_args!("{:.1}", t_idle.elapsed().as_secs_f64() * 1000.0),
+                "released smaller idle_class before prefill arena upgrade"
+            );
         }
         // A closed group's idle slots, which this group's class takes up
         // again, are kept in the change's keep phase, their allocation kept
@@ -2135,7 +2126,15 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             self.resources.release_class();
             self.idle_class.idle_with_arena(Some(buffer_places), arena_bytes, claims);
             self.idle_class.idle(None, idle);
-            if graph_record_s > 0.0 {
+            // On backends that update graphs in-flight (CUDA), first-time cold
+            // graph capture before any `IdleClass` eviction (`idle_class_evictions == 0`)
+            // is one-time compilation, not an eviction rebuild cost; only charge
+            // `graph_record_s` into `IdleClass` valuation once an eviction has
+            // occurred (matching `ownership.rs`) or on backends where each slot
+            // records its own command buffers.
+            let attribute_record_s = !self.execution.device().backend().graphs_update_in_flight()
+                || self.served.borrow().idle_class_evictions > 0;
+            if attribute_record_s && graph_record_s > 0.0 {
                 self.idle_class.record_rebuild(graph_record_s, true);
                 let total_rebuild = self.idle_class.rebuild_seconds();
                 self.served.borrow_mut().record_idle_class_rebuild(total_rebuild);
@@ -2266,6 +2265,32 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     /// chain runs at most that many launches.
     pub fn group_places(&self) -> std::num::NonZeroUsize {
         self.group_class.as_ref().map_or(std::num::NonZeroUsize::MIN, |class| class.places)
+    }
+
+    /// Maximum prompt chunks one uncontended prompt-group pass chains right
+    /// now: `1` when an elastic expert bank already holds every expert in its
+    /// home slots (`all_whole_published`, `RunStage::Resident`, where there
+    /// are zero streaming misses to amortize across chained chunks), otherwise
+    /// `min(chain_capacity, load.pass(limits))`. Single owner shared by
+    /// `open_group_capped` and periodic prefix checkpoint stride alignment.
+    pub fn prompt_group_places(&self) -> std::num::NonZeroUsize {
+        if self
+            .family
+            .expert_bank()
+            .is_some_and(super::ElasticBank::all_whole_published)
+        {
+            return std::num::NonZeroUsize::MIN;
+        }
+        let places = self
+            .chain_capacity()
+            .get()
+            .min(self.execution.load().pass(self.execution.policy().limits()).get());
+        std::num::NonZeroUsize::new(places).unwrap_or(std::num::NonZeroUsize::MIN)
+    }
+
+    /// Total prompt groups opened so far on this domain.
+    pub fn served_prompt_groups(&self) -> u64 {
+        self.served.borrow().prompt_groups
     }
 
     /// The slots the expert bank commits now; none without an elastic bank.
@@ -3033,6 +3058,23 @@ impl StateSlabsInner {
             _ => {}
         }
     }
+
+    pub(super) fn history_prefix_held(&self) -> u64 {
+        self.history.prefix.held()
+    }
+
+    pub(super) fn recurrent_prefix_held(&self) -> u64 {
+        self.recurrent.prefix.held()
+    }
+
+    pub(super) fn value_prefix_pools(
+        &self,
+        history: crate::memory::ledger::Value,
+        recurrent: crate::memory::ledger::Value,
+    ) {
+        self.history.prefix.held.iter().for_each(|cached| cached.value(history));
+        self.recurrent.prefix.held.iter().for_each(|cached| cached.value(recurrent));
+    }
 }
 
 /// RAII guard keeping in-flight `provision_after_open` state demands protected
@@ -3368,10 +3410,25 @@ impl StateSlabs {
 
     /// Value the retained prefixes' cache (`Cached::value`): what the entry
     /// their holder evicts first saves ([`ExecutorDomain::value_cache`]).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn value_prefix(&mut self, value: crate::memory::ledger::Value) {
-        let inner = self.inner.borrow();
-        inner.history.prefix.held.iter().for_each(|cached| cached.value(value));
-        inner.recurrent.prefix.held.iter().for_each(|cached| cached.value(value));
+        self.inner.borrow().value_prefix_pools(value, value);
+    }
+
+    pub(super) fn value_prefix_pools(
+        &self,
+        history: crate::memory::ledger::Value,
+        recurrent: crate::memory::ledger::Value,
+    ) {
+        self.inner.borrow().value_prefix_pools(history, recurrent);
+    }
+
+    pub(super) fn history_prefix_held(&self) -> u64 {
+        self.inner.borrow().history_prefix_held()
+    }
+
+    pub(super) fn recurrent_prefix_held(&self) -> u64 {
+        self.inner.borrow().recurrent_prefix_held()
     }
 
     /// What yields took of the spare slabs that the stores still hold:

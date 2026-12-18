@@ -1850,23 +1850,30 @@ impl Directory {
         out
     }
 
+    /// Whether any group satisfying `eligible` has a pending background cover
+    /// read (`Self::cover_order` would return an expert for it).
+    pub fn cover_pending_for(&self, eligible: impl Fn(usize) -> bool) -> bool {
+        self.should_cover()
+            && self.host.iter().enumerate().any(|(group, tier)| {
+                eligible(group)
+                    && if tier.covers() {
+                        tier.lacked() > 0
+                    } else {
+                        self.group_disjoint_covers(group)
+                            && tier.can_accept_disjoint_cover()
+                            && tier
+                                .lacking_unskipped(|staged| self.in_bank(staged.0, staged.1))
+                                .next()
+                                .is_some()
+                    }
+            })
+    }
+
     /// Whether a group whose store covers its experts outside lent records
     /// (or disjointly across VRAM + host tier with free/banked cover room
     /// available right now) lacks one, which the cover reads ([`Self::cover_order`]).
     pub fn cover_pending(&self) -> bool {
-        self.should_cover()
-            && self.host.iter().enumerate().any(|(group, tier)| {
-                if tier.covers() {
-                    tier.lacked() > 0
-                } else {
-                    self.group_disjoint_covers(group)
-                        && tier.can_accept_disjoint_cover()
-                        && tier
-                            .lacking_unskipped(|staged| self.in_bank(staged.0, staged.1))
-                            .next()
-                            .is_some()
-                }
-            })
+        self.cover_pending_for(|_| true)
     }
 
     /// The lender's bank group and its lent records `[0, count)`, beside a host
@@ -2330,10 +2337,14 @@ impl Directory {
             .fold(false, |unmapped, (records, victims)| unmapped | records.refill_with(victims, at, immediate))
     }
 
-    /// Whether any host tier lacks a ready record beyond its cut-in pool for an
-    /// active `tier_copy_dma` prefill demand landing.
+    /// Whether any incomplete host tier (`lacked() > 0`) lacks a ready record
+    /// beyond its cut-in pool for an active `tier_copy_dma` prefill demand
+    /// landing. Complete tiers (`lacked() == 0`) can never land and may have
+    /// `POLICY_RESOLVED == 1` published, so they must never be evicted here.
     pub fn needs_scratch_dma_reclaim(&self) -> bool {
-        self.host.iter().any(|records| !records.has_ready_beyond_pool())
+        self.host
+            .iter()
+            .any(|records| records.lacked() > 0 && !records.has_ready_beyond_pool())
     }
 
     /// Immediately release all `Host::Graced` records across every host tier
@@ -4977,6 +4988,20 @@ impl Directory {
     /// holes.
     pub fn records(&self) -> Vec<usize> {
         self.bank.counts()
+    }
+
+    /// Number of present (non-`Absent`) bank records in `group` that are not
+    /// permanently quarantined (`Record::Quarantined` or
+    /// `is_quarantined(record)`): the upper bound on records `group` can
+    /// eventually evict once all transient pins, in-flight DMA/copies,
+    /// landings, and running steps drain.
+    pub fn eventually_evictable_bank_records(&self, group: usize, mut is_quarantined: impl FnMut(usize) -> bool) -> usize {
+        self.bank
+            .records(group)
+            .iter()
+            .enumerate()
+            .filter(|&(record, &content)| !matches!(content, Record::Absent | Record::Quarantined) && !is_quarantined(record))
+            .count()
     }
 
     /// The records group `group` evicts to hold `target` records

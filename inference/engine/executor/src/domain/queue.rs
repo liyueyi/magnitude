@@ -231,6 +231,16 @@ impl<F: ProgramFamily> Queue<F> {
         }
     }
 
+    /// Whether the queue holds a chain or queued step referencing `request`.
+    pub(super) fn references(&self, request: RequestId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Chain(chain) => chain.holder == request,
+            Self::Opening(steps) => steps.iter().any(|step| step.references(request)),
+            Self::Successor(step) => step.references(request),
+        }
+    }
+
     /// The holder of the chain under way.
     fn holder(&self) -> Option<RequestId> {
         match self {
@@ -297,7 +307,6 @@ impl<F: ProgramFamily> Queue<F> {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         matches!(self, Self::Empty)
     }
@@ -361,6 +370,10 @@ impl Unchained<'_> {
 }
 
 impl<F: ProgramFamily> QueuedStep<F> {
+    fn references(&self, request: RequestId) -> bool {
+        self.predicted.iter().any(|operation| operation.request() == request)
+    }
+
     /// Wait for the step nobody claims and drop it: each of its passes
     /// that ran rows ahead in the bank's step is discarded, no verdict
     /// judging it (`ElasticBank::discarded`), once its step completed.
@@ -429,16 +442,14 @@ pub(super) fn continuations(
     operations: &[Operation],
     verifying: impl Fn(RequestId) -> bool,
     publishing: impl Fn(RequestId) -> bool,
-    fuses_draft_taps: bool,
+    _fuses_draft_taps: bool,
     context: usize,
 ) -> Option<Vec<Operation>> {
     operations
         .iter()
         .map(|operation| {
             let request = operation.request();
-            let drafts_next = verifying(request)
-                || (fuses_draft_taps && operation.demand().computes_features());
-            match drafts_next {
+            match verifying(request) {
                 true => None,
                 false => continuation_of(operation, publishing(request), context),
             }
@@ -1952,15 +1963,16 @@ mod tests {
         assert!(continuations(std::slice::from_ref(&declined), |id| id == RequestId(3), |_| false, false, 9).is_none());
     }
 
-    /// On a load whose features are a separate draft's fused taps, a round
-    /// drafting nothing publishes no feature: a decode publishing one
-    /// prepares the next round's draft, and queues no decode behind it; a
-    /// plain decode queues one as anywhere, which publishes its feature
-    /// where the next round prepares.
+    /// A non-verifying plain decode that publishes fused draft taps to keep an
+    /// active own-history drafter gap-free pipelines lookahead continuations
+    /// carrying `Demand::FEATURES`, while a verifying round queues no decode
+    /// behind it.
     #[test]
     fn a_decode_preparing_a_fused_draft_queues_no_decode_behind_it() {
-        let preparing = decode(Demand::SELECT | Demand::FEATURES, vec![TokenId(5)]);
-        assert!(continuations(std::slice::from_ref(&preparing), |_| false, |_| false, true, 9).is_none());
+        let publishing_plain = decode(Demand::SELECT | Demand::FEATURES, vec![TokenId(5)]);
+        let queued = continuations(std::slice::from_ref(&publishing_plain), |_| false, |_| false, true, 9).unwrap();
+        assert_eq!(queued[0].demand(), Demand::SELECT | Demand::FEATURES);
+        assert!(continuations(std::slice::from_ref(&publishing_plain), |id| id == publishing_plain.request(), |_| false, true, 9).is_none());
         let plain = decode(Demand::SELECT, vec![TokenId(5)]);
         let queued = continuations(std::slice::from_ref(&plain), |_| false, |_| false, true, 9).unwrap();
         assert_eq!(queued[0].demand(), Demand::SELECT);

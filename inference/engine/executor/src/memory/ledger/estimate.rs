@@ -113,6 +113,7 @@ mod m5_estimate_derivation_tests {
             lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
             user_reserve: 0,
             user_cap: None,
+            commit_headroom: None,
         };
         let dxgi_bumped = 15_765_368_832u64;
         let dxgi_normal = 14_720_036_864u64;
@@ -152,6 +153,110 @@ mod m5_estimate_derivation_tests {
             est.live_wddm_bank_headroom(dxgi_normal, snapped_left, 0),
             0,
             "must stop immediately with 0 overshoot when DXGI.Budget snaps back"
+        );
+    }
+
+    /// Issue #568: on asymmetric BIOS-split Windows Strix Halo (96 GiB BIOS
+    /// VRAM + 31.78 GiB OS RAM + `--ram-max 90G`), `Estimate` must report
+    /// OS-managed RAM separately (`os_ram_capacity` / `os_ram_room`) and
+    /// `live_uma_bank_headroom_with_grant` must stop optional bank growth when
+    /// EITHER Windows physical OS RAM collapses below `windows_uma_bank_reserve`
+    /// (even with a 300 GB pagefile and 20 GiB free in `heap[1]`) OR Windows
+    /// virtual commit headroom is exhausted.
+    #[test]
+    fn live_uma_bank_headroom_stops_when_os_ram_or_commit_exhausted_on_strix_halo_96_32() {
+        use crate::memory::ledger::{DeviceGrant, DeviceLedgers, Ledgers, LoadShape, Sample};
+        use std::sync::Arc;
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        let scope = Ledgers::new();
+        let now = Instant::now();
+        let os_ram = 34_118_959_104u64; // ~31.78 GiB
+        let dedicated = 96 * GIB; // 103,079,215,104 B
+        let heap1_budget = 97_925_251_072u64; // 91.20 GiB
+        let heap0_budget = 16_206_505_984u64; // 15.09 GiB
+
+        let mk_host = |os_free: u64, commit: u64| seismic::HostSample {
+            at: now,
+            page_bytes: 4096,
+            total: os_ram,
+            // Mirrors `windows::memory::sample_with_limits`, which bounds
+            // `HostSample::supply` to `min(phys_balance, commit_balance)`.
+            supply: seismic::Supply {
+                free_beyond_target: os_free.min(commit) as i64,
+                clean_cache: 0,
+                cold_reclaimable: 0,
+            },
+            reclaim_band: 0,
+            counted: seismic::Counted { at: now, lag: Duration::ZERO },
+            cold: seismic::ColdPages::default(),
+            evicted_anon: 0,
+            swap_used: 0,
+            own_reclaimed: None,
+            wired: None,
+            harm: None,
+            pressure: Some(seismic::PressureLevel::Normal),
+            psi_stall_us: None,
+            lag: seismic::Lag { release: Duration::ZERO, growth: Duration::ZERO },
+            user_reserve: 0,
+            user_cap: Some(90 * GIB),
+            commit_headroom: Some(commit),
+        };
+
+        let init_host = mk_host(18 * GIB, 200 * GIB);
+        let sample = Sample::scripted(scope.changes(), init_host);
+        let (ledgers, _) = DeviceLedgers::unified_in(&scope, Arc::new(LoadShape { stores: Vec::new() }))
+            .read_granted(
+                &sample,
+                DeviceGrant::HostBudget {
+                    capacity: heap1_budget + heap0_budget,
+                    left: heap1_budget + heap0_budget,
+                    dedicated,
+                    dedicated_left: heap1_budget,
+                },
+            );
+        let est = ledgers.device().estimate();
+        assert_eq!(est.dedicated(), dedicated);
+        assert_eq!(est.os_ram_capacity(), os_ram);
+        assert_eq!(est.os_ram_room(), 18 * GIB);
+
+        let live_grant = Some(seismic::memory::Grant {
+            left: 20 * GIB + heap0_budget,
+            device_local_left: Some(20 * GIB),
+            max_block_left: Some(20 * GIB),
+        });
+
+        // 1. Healthy OS RAM (18 GiB) + healthy commit (200 GiB) + 20 GiB free on heap[1]: admits growth.
+        let healthy = est.live_uma_bank_headroom_with_grant(&init_host, live_grant, 0, 0, 0);
+        assert!(healthy >= 15 * GIB, "healthy Strix Halo 96/32 must admit bank growth, got {healthy}");
+
+        // 2. OS physical RAM collapses to 500 MiB (< windows_uma_bank_reserve(31.78 GiB) ~1017 MiB)
+        //    even with a 300 GB pagefile (200 GiB commit) and 20 GiB free on heap[1]: stops at 0.
+        let starved_os = mk_host(500 * MIB, 200 * GIB);
+        assert_eq!(
+            est.live_uma_bank_headroom_with_grant(&starved_os, live_grant, 0, 0, 0),
+            0,
+            "optional bank growth must stop when Windows physical OS RAM collapses below OS reserve even with a 300 GB pagefile"
+        );
+
+        // 3. Moderate commit ceiling (15 GiB) with 10 GiB OS RAM + 20 GiB free on heap[1]:
+        //    must cap combined supply at exactly `15 GiB - cache_reserve` (never 30 GiB).
+        let moderate_commit = mk_host(10 * GIB, 15 * GIB);
+        let bounded = est.live_uma_bank_headroom_with_grant(&moderate_commit, live_grant, 0, 0, 0);
+        assert_eq!(
+            bounded,
+            15 * GIB - est.cache_reserve(),
+            "Windows virtual commit (15 GiB) must cap UMA bank headroom to exact 15 GiB - cache_reserve"
+        );
+
+        // 4. Exhausted Windows commit (1 GiB, below 2 GiB cache_reserve) with 20 GiB free
+        //    on heap[1]: must stop at 0 rather than letting `with_dedicated_free` add +20 GiB.
+        let tight_commit = mk_host(18 * GIB, GIB);
+        assert_eq!(
+            est.live_uma_bank_headroom_with_grant(&tight_commit, live_grant, 0, 0, 0),
+            0,
+            "optional bank growth must stop when Windows virtual commit headroom falls below reserve"
         );
     }
 }
@@ -240,6 +345,10 @@ pub(super) struct Read {
     /// Immediate non-swapping supply (`Reading::immediate_supply`): excludes
     /// swap/compressor-backed `cold_reclaimable` pages.
     immediate_supply: i64,
+    /// Immediate non-swapping supply of OS-managed host RAM alone
+    /// (`Reading::os_immediate_supply`), before folding in any OS-unmanaged
+    /// BIOS-dedicated VRAM carve-out.
+    os_immediate_supply: i64,
     /// OS/container reserve that unreclaimable pinned host allocations must
     /// leave untouched (`Reading::pinned_reserve(unit)`): 0 on device stores.
     pinned_reserve: u64,
@@ -364,6 +473,16 @@ pub struct Estimate {
     /// `held()` after honoring each state pool's pinned physical block floor
     /// (`State::releasable_prefix`).
     releasable_prefix: u64,
+    /// Net bytes of backed non-`Records` `CacheKind::Spare` releasable right
+    /// now without evicting `CacheKind::Prefix` (`State::releasable_pooled_caches`).
+    releasable_spare: u64,
+    /// Additional backed non-`Records` `CacheKind::Spare` bytes in state pool
+    /// blocks unlocked when backed `CacheKind::Prefix` evicts.
+    prefix_unlocked_spare: u64,
+    /// Maximum net bytes evicting yielding `CacheKind::Prefix` entries (plus
+    /// any backed state-pool `Spare` unlocked by those yielding entries) can
+    /// release from `held()` (`State::yielding_prefix`).
+    yielding_prefix: u64,
     /// A change of the process's no reading shows yet.
     pending: bool,
     /// The store's readings so far with some of the process's bytes
@@ -447,6 +566,19 @@ impl Estimate {
         self.read.credited
     }
 
+    /// Live physical bytes of this process resident in the store: `allocated`
+    /// less pages known nonresident or unobserved at the latest reading, plus
+    /// grants' `credited` bytes. Equals `read.in_use()` at the reading instant
+    /// (so `physical_resident() - bank_hold_ceiling()` equals the exact reserve
+    /// deficit `reserve - supply`), and immediately reflects subsequent
+    /// allocations and frees before the next OS reading.
+    pub(crate) fn physical_resident(&self) -> u64 {
+        self.allocated
+            .saturating_sub(self.read.nonresident)
+            .saturating_sub(self.read.unobserved)
+            .saturating_add(self.read.credited)
+    }
+
     /// The store's supply at the reading (§4.2): free memory less the OS's
     /// target, clean cache and, once harm is judged, cold reclaimable pages;
     /// below zero where the OS has fallen below its target by more than the
@@ -527,6 +659,14 @@ impl Estimate {
         self.read.capacity
     }
 
+    /// Structural ceiling for this process beside nothing else:
+    /// `min(capacity, user_cap)`.
+    pub fn structural_budget(&self) -> u64 {
+        self.read
+            .user_cap
+            .map_or(self.read.capacity, |cap| self.read.capacity.min(cap))
+    }
+
     /// Total physical bytes of the store (`Reading::total`), without applying
     /// a GPU wired ceiling, bounded by any configured `user_cap`. On unified
     /// Metal (`HostGrant::Wired`), this bounds wired allocations plus unwired
@@ -535,6 +675,31 @@ impl Estimate {
         self.read
             .user_cap
             .map_or(self.read.total, |cap| self.read.total.min(cap))
+    }
+
+    /// OS-unmanaged BIOS-dedicated VRAM bytes folded into this unified store
+    /// (`Reading::dedicated`); `0` on non-carveout stores.
+    pub fn dedicated(&self) -> u64 {
+        self.read.dedicated
+    }
+
+    /// Structural capacity of OS-managed host RAM (`total - dedicated`,
+    /// bounded by `user_cap`) on asymmetric BIOS-split UMA hosts where host
+    /// heap / runtime / pipelines cannot reside in BIOS-dedicated VRAM.
+    pub fn os_ram_capacity(&self) -> u64 {
+        let os_total = self.read.total.saturating_sub(self.read.dedicated);
+        self.read
+            .user_cap
+            .map_or(os_total, |cap| os_total.min(cap))
+    }
+
+    /// Live immediate non-swapping room in OS-managed host RAM alone
+    /// (`max(0, os_immediate_supply)` bounded by [`Self::os_ram_capacity`]).
+    /// Never credits BIOS-dedicated VRAM onto OS host RAM.
+    pub fn os_ram_room(&self) -> u64 {
+        let avail = u64::try_from(self.read.os_immediate_supply.max(0))
+            .expect("a store's bytes fit u64");
+        avail.min(self.os_ram_capacity())
     }
 
     /// Room in the store's own supply without the wired GPU grant ceiling:
@@ -625,33 +790,38 @@ impl Estimate {
         self.releasable_prefix
     }
 
-    /// Non-bank cache bytes (`GraphSlots`, `Prefix`) that currently yield to
-    /// `CacheKind::Bank` under the ledger's per-byte value comparison.
+    pub fn releasable_spare(&self) -> u64 {
+        self.releasable_spare
+    }
+
+    pub fn prefix_unlocked_spare(&self) -> u64 {
+        self.prefix_unlocked_spare
+    }
+
+    /// Non-bank cache bytes (`GraphSlots`, `Prefix` + any state-pool `Spare`
+    /// unlocked by evicting `Prefix`) that currently yield to `CacheKind::Bank`
+    /// under the ledger's per-byte value comparison.
     pub(crate) fn yielding_cache(&self) -> u64 {
         let graph_slots = if self.graph_slots_yield_to_bank {
             self.cache_of(CacheKind::GraphSlots)
         } else {
             0
         };
-        let prefix = if self.prefix_yields_to_bank {
-            self.releasable_prefix
-        } else {
-            0
-        };
-        graph_slots.saturating_add(prefix)
+        graph_slots.saturating_add(self.yielding_prefix)
     }
 
     /// Holdings that compete with the elastic bank against `bank_budget()` /
     /// `pinned_budget()` / `cap()`: total `held()` less non-bank caches that
-    /// currently yield to `CacheKind::Bank` ([`Self::yielding_cache`]) and
-    /// already-evicted free granules waiting in `bank_spare` (which `room_in_with`
-    /// already excludes from `beside`), so yielding `GraphSlots`/`Prefix` or
-    /// returning `Experts` pool blocks never falsely trigger a cascading shrink
-    /// against `CacheKind::Table` (#614).
+    /// currently yield to `CacheKind::Bank` ([`Self::yielding_cache`]),
+    /// already-evicted free granules waiting in `bank_spare`, and immediately
+    /// releasable backed non-bank `Spare` blocks (`releasable_spare`), so
+    /// yielding caches or returning pool blocks never falsely trigger a
+    /// cascading shrink against `CacheKind::Table` (#614).
     pub(crate) fn held_non_yielding(&self) -> u64 {
         self.held()
             .saturating_sub(self.yielding_cache())
             .saturating_sub(self.bank_spare)
+            .saturating_sub(self.releasable_spare)
     }
 
     /// The one bound on an allocation (Seismic's, through an entry): the
@@ -805,6 +975,42 @@ impl Estimate {
     /// reclaim_band, wired_cap)` on wired unified Metal stores.
     pub fn bank_hold_ceiling(&self) -> u64 {
         self.headroom(false).elastic_bank_hold_ceiling
+    }
+
+    /// Bytes by which live physical residency exceeds `min(bank_hold_ceiling(), cap())`:
+    /// on Windows WDDM discrete devices (`WddmLocal`), equals `wddm_reserve - live_left`
+    /// at the reading instant; on Linux Vulkan (`TtmSpill`), equals TTM spill excess;
+    /// on Linux CUDA (`Fixed`), equals external-context headroom deficit; on UMA/Metal,
+    /// equals compaction / wired / reclaim-band excess.
+    pub fn bank_reserve_excess(&self) -> u64 {
+        let ceiling = self.bank_hold_ceiling();
+        let limit = self.read.cap.map_or(ceiling, |cap| ceiling.min(cap));
+        self.physical_resident().saturating_sub(limit)
+    }
+
+    /// Ceiling that runtime committed admissions (`AdmitBudget::Store`)
+    /// proactively preserve by reclaiming backed elastic cache before eating
+    /// into the store's reserve band:
+    /// - On discrete device stores (`StoreReserveKind::Discrete`: Windows WDDM
+    ///   `WddmLocal`, Linux Vulkan `TtmSpill`, Linux CUDA `Fixed`), which have
+    ///   no OS paging/pressure `Boundary`, returns [`Self::bank_hold_ceiling`]
+    ///   so committed KV/scratch/component allocations never silently push VRAM
+    ///   into WDDM VidMm or AMDGPU TTM paging while backed elastic cache sits
+    ///   above floor.
+    /// - On host-backed stores (`Host`, `WiredUnified`, `UnwiredUnified`),
+    ///   where OS paging/pressure `Boundary` governs shortages and elastic
+    ///   cache follows `bank_hold_ceiling()` at flight boundaries, returns
+    ///   [`Self::budget`].
+    ///
+    /// Mandatory committed admission refusal (`Err(Short)`) always remains
+    /// bounded by full [`Self::budget`] once backed cache is exhausted.
+    pub(super) fn admission_reserve_ceiling(&self) -> u64 {
+        match self.read.policy.kind {
+            StoreReserveKind::Discrete { .. } => self.bank_hold_ceiling(),
+            StoreReserveKind::Host { .. }
+            | StoreReserveKind::WiredUnified { .. }
+            | StoreReserveKind::UnwiredUnified { .. } => self.budget(),
+        }
     }
 
     /// Room available to elastic bank growth under `rise` (host supply pulse)
@@ -1271,7 +1477,14 @@ impl Estimate {
             None => (self.read.dedicated_free, self.read.grant, None),
         };
         let newly_evicted = sample.evicted_anon.saturating_sub(self.read.evicted_anon);
-        let immediate_supply = Reading::host(sample)
+        let os_reading = Reading::host(sample);
+        if self.read.dedicated > 0 {
+            let os_reserve = crate::memory::headroom::windows_uma_bank_reserve(sample.total);
+            if os_reading.immediate_supply() < i64::try_from(os_reserve).unwrap_or(i64::MAX) {
+                return 0;
+            }
+        }
+        let immediate_supply = os_reading
             .with_dedicated_free(self.read.dedicated, dedicated_free)
             .immediate_supply();
         let headroom = self.unwired_uma_incremental_headroom_with_grant(
@@ -1362,7 +1575,8 @@ impl Estimate {
     }
 
     /// Reconcile `host.supply.cold_reclaimable` against this ledger's own
-    /// resident/unwired pages via the single-owner conservation law
+    /// resident/unwired pages and compressed-store occupancy via the
+    /// single-owner conservation laws [`reconcile_own_residency`] and
     /// [`reconcile_unobserved_cold_supply`], shared across live wired headroom
     /// and `magnitude hardware` physical free reporting (#614).
     fn reconciled_cold_supply(&self, host: &seismic::HostSample, total_bytes: u64, immediate_free: i128) -> u64 {
@@ -1374,11 +1588,13 @@ impl Estimate {
             Some(wired) => self.wired.saturating_sub(wired.wire_count),
             None => 0,
         };
-        let actually_wired = self.wired.saturating_sub(unwired);
-        let pageable = self.allocated.saturating_sub(actually_wired);
-        let nonresident = host.own_reclaimed.map_or(0, |own| own.bytes.min(pageable));
-        let resident = self.allocated.saturating_sub(nonresident);
-        let pageable_resident = pageable.saturating_sub(nonresident);
+        let own = reconcile_own_residency(
+            self.allocated,
+            self.wired,
+            unwired,
+            host.wired.is_some(),
+            host.own_reclaimed,
+        );
         let own_idle = self.cache_of[CacheKind::Prefix.index()]
             .saturating_add(self.cache_of[CacheKind::Drafter.index()])
             .saturating_add(self.cache_of[CacheKind::Vision.index()])
@@ -1386,18 +1602,19 @@ impl Estimate {
         reconcile_unobserved_cold_supply(
             host.supply.cold_reclaimable,
             immediate_used,
-            resident,
-            pageable_resident,
+            own.resident,
+            own.stored,
+            own.pageable_resident,
             own_idle,
         )
     }
 
     /// Physical free bytes of host RAM from a fresh `host` sample reconciled
     /// against this ledger's resident memory via the same conservation law as
-    /// `State::cold_supply`: when this process holds unwired/pageable resident
-    /// pages (`pageable_resident > 0`) and the OS cannot isolate our own cold
-    /// pages (`host.cold.own.is_none()`), our own inactive pages are never
-    /// counted as free RAM in `magnitude hardware` (#614).
+    /// `State::cold_supply`: when the OS cannot isolate our own cold pages
+    /// (`host.cold.own.is_none()`), our own resident pages, compressed store,
+    /// and stale inactive snapshots are never counted as free RAM in
+    /// `magnitude hardware` (#614).
     pub fn reconcile_host_physical_free(&self, host: &seismic::HostSample, os_capacity: u64) -> u64 {
         let os_total = host.total.saturating_add(host.user_reserve).min(os_capacity);
         let immediate_free = i128::from(host.supply.free_beyond_target)
@@ -1435,6 +1652,7 @@ impl Estimate {
         let bank = self.cache_of(CacheKind::Bank)
             + self.cache_of(CacheKind::Table)
             + self.bank_spare
+            + self.releasable_spare
             + reclaimed_cache;
         let beside = self.committed.saturating_add(self.cache.saturating_sub(bank)).saturating_add(self.shed);
         let room = budget.saturating_sub(beside.saturating_add(reserve));
@@ -1456,7 +1674,9 @@ impl Estimate {
         let held = self.cache_of(CacheKind::Bank) + self.cache_of(CacheKind::Table) + self.bank_spare;
         let total = if self.is_unwired_unified_host() {
             let mut counterfactual = self.clone();
-            let clamped = reclaimed_cache.min(counterfactual.cache.saturating_sub(held));
+            let clamped = reclaimed_cache
+                .saturating_add(self.releasable_spare)
+                .min(counterfactual.cache.saturating_sub(held));
             let physical = clamped.min(counterfactual.allocated);
             counterfactual.cache = counterfactual.cache.saturating_sub(clamped);
             counterfactual.allocated = counterfactual.allocated.saturating_sub(physical);
@@ -1605,6 +1825,7 @@ impl State {
     /// free granules so peer ranks sharing `HostRam` never count each other's
     /// records-pool spare granules as their own in-place spare.
     pub(super) fn estimate_at(&self, read: Read, rank: u32) -> Estimate {
+        let (releasable_spare, releasable_prefix, prefix_unlocked_spare) = self.releasable_pooled_caches();
         Estimate {
             read,
             committed: self.committed,
@@ -1618,7 +1839,10 @@ impl State {
             bank_value: self.bank_value(),
             graph_slots_yield_to_bank: self.graph_slots_yield_to_bank(),
             prefix_yields_to_bank: self.prefix_yields_to_bank(),
-            releasable_prefix: self.releasable_prefix(),
+            releasable_prefix,
+            releasable_spare,
+            prefix_unlocked_spare,
+            yielding_prefix: self.yielding_prefix(),
             pending: self.journal.pending(),
             unobserved_readings: self.unobserved_readings,
             accounting_violations: self.accounting_violations,
@@ -1708,18 +1932,19 @@ impl State {
         let figures = reading.supply();
         // None of the process's pages is supply (its cold pages are left
         // out of it below), but those the OS compressed or swapped out are
-        // in no figure of what the store uses either. The OS reports those
-        // where it can ([`Reading::own_reclaimed`]), counting anonymous
-        // memory the ledger does not hold beside the process's pageable
-        // bytes, so they are bounded by those; actually-wired bytes are never
-        // reclaimed, while any `unwired` shortfall (`wired_own - ceiling.wired`)
-        // IS physically pageable and compressible in the OS (#614).
-        let actually_wired = visible.wired.saturating_sub(unwired);
-        let pageable = visible.allocated.saturating_sub(actually_wired);
+        // in no figure of what the store uses either ([`reconcile_own_residency`]).
         let reclaimed = reading.own_reclaimed();
-        let nonresident = reclaimed.map_or(0, |own| own.bytes.min(pageable));
-        let resident = visible.allocated - nonresident;
-        let pageable_resident = pageable.saturating_sub(nonresident);
+        let own_residency = reconcile_own_residency(
+            visible.allocated,
+            visible.wired,
+            unwired,
+            reading.ceiling().is_some(),
+            reclaimed,
+        );
+        let nonresident = own_residency.nonresident;
+        let resident = own_residency.resident;
+        let stored = own_residency.stored;
+        let pageable_resident = own_residency.pageable_resident;
         let immediate_used = u64::try_from(
             (i128::from(reading.total())
                 - i128::from(figures.free_beyond_target)
@@ -1730,7 +1955,7 @@ impl State {
         // Others' cold pages are supply by the judgment of the readings
         // before this one: the boundary folds this reading below, with the
         // room the process's bytes in use leave, which the supply sets.
-        let reconciled_cold = self.cold_supply(&reading, figures, immediate_used, resident, pageable_resident);
+        let reconciled_cold = self.cold_supply(&reading, figures, immediate_used, resident, stored, pageable_resident);
         let rest = i64::try_from(reading.clean_cache_supply() + reconciled_cold).expect("a store's bytes fit i64");
         let supply = figures.free_beyond_target + rest;
         // What the store uses beyond its supply is others' and the
@@ -1760,6 +1985,11 @@ impl State {
                         unobserved,
                         resident,
                         used,
+                        allocated = visible.allocated,
+                        nonresident,
+                        immediate_used,
+                        reconciled_cold,
+                        unwired,
                         "the ledger holds bytes in RAM that the store's use does not, where the OS reports its own pages out of RAM exactly"
                     );
                 }
@@ -1775,7 +2005,6 @@ impl State {
         // RAM, in what the store uses and in no byte of `in_use`: its
         // figure is an estimate at the compressor's machine-wide ratio, so
         // others' are no less than none.
-        let stored = reclaimed.map_or(0, |own| own.stored.min(nonresident));
         let raw_others = (used - in_use).saturating_sub(stored);
         // Under a positive `lag.growth` (e.g. a Linux cgroup's 2 s memcg
         // flush), the OS may flush an own growth into `supply` earlier than
@@ -1918,6 +2147,7 @@ impl State {
             dedicated_free: reading.dedicated_free(),
             supply,
             immediate_supply,
+            os_immediate_supply: reading.os_immediate_supply(),
             pinned_reserve,
             cache_reserve,
             policy,
@@ -1972,6 +2202,7 @@ impl State {
         figures: seismic::Supply,
         immediate_used: u64,
         resident: u64,
+        stored: u64,
         pageable_resident: u64,
     ) -> u64 {
         let Some(paging) = reading.paging() else {
@@ -1980,8 +2211,9 @@ impl State {
         if paging.harm.is_none() || reading.reserve_policy_spec(u64::MAX).is_unwired_unified() {
             return 0;
         }
+        let max_others_resident = immediate_used.saturating_sub(resident.saturating_add(stored));
         match paging.own_cold {
-            Some(_) => figures.cold_reclaimable.min(paging.cold),
+            Some(_) => figures.cold_reclaimable.min(paging.cold).min(max_others_resident),
             None => {
                 let own_idle = self.cache_of[CacheKind::Prefix.index()]
                     .saturating_add(self.cache_of[CacheKind::Drafter.index()])
@@ -1991,6 +2223,7 @@ impl State {
                     figures.cold_reclaimable,
                     immediate_used,
                     resident,
+                    stored,
                     pageable_resident,
                     own_idle,
                 )
@@ -1999,27 +2232,92 @@ impl State {
     }
 }
 
+/// Reconciled view of this process's own ledgered allocations inside a host
+/// store reading: bytes held out of RAM by the OS (`nonresident`), bytes
+/// remaining uncompressed in RAM (`resident`), bytes of our compressed pages
+/// occupying the OS's in-RAM compressed store (`stored`), and known-pageable
+/// resident bytes (`pageable_resident`).
+///
+/// Single owner shared across [`State::read`] and
+/// [`Estimate::reconciled_cold_supply`] (#614).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OwnResidency {
+    nonresident: u64,
+    resident: u64,
+    stored: u64,
+    pageable_resident: u64,
+}
+
+/// Reconcile this process's ledgered `allocated` / `wired` bytes against an
+/// optional OS per-process compression/swap report (`own_reclaimed`).
+///
+/// - For hard OS-pinned host memory (`advisory_wired == false`, e.g. CUDA
+///   `cudaHostAlloc` / `cuMemHostRegister`), wired bytes cannot be compressed
+///   or swapped by the OS, so `nonresident` is bounded by `pageable =
+///   allocated - (wired - unwired)`.
+/// - For advisory GPU residency ceilings (`advisory_wired == true`, Apple
+///   Silicon Metal `MTLResidencySet`), macOS can lapse residency and compress
+///   our `MAP_ANON` backing pages into `task_vm_info.compressed`
+///   (`own.exact == true`). Because the ceiling's wire count
+///   (`iogpu_in_use_memory`) is machine-wide (`our_wired + others_iogpu`),
+///   `unwired = wired_own.saturating_sub(ceiling.wired)` under-reports our true
+///   unwired bytes by up to `others_iogpu` (reading `0` whenever
+///   `others_iogpu >= true_unwired`). Exact per-process `own.bytes` is
+///   therefore credited directly against `allocated` so masked residency lapses
+///   never leave compressed bytes counted as resident (#614).
+fn reconcile_own_residency(
+    allocated: u64,
+    wired: u64,
+    unwired: u64,
+    advisory_wired: bool,
+    own_reclaimed: Option<seismic::OwnReclaimed>,
+) -> OwnResidency {
+    let actually_wired = wired.saturating_sub(unwired);
+    let pageable = allocated.saturating_sub(actually_wired);
+    let nonresident = own_reclaimed.map_or(0, |own| {
+        let compressible = if advisory_wired && own.exact {
+            allocated
+        } else {
+            pageable
+        };
+        own.bytes.min(compressible)
+    });
+    let resident = allocated - nonresident;
+    let stored = own_reclaimed.map_or(0, |own| own.stored.min(nonresident));
+    let pageable_resident = pageable.saturating_sub(nonresident);
+    OwnResidency {
+        nonresident,
+        resident,
+        stored,
+        pageable_resident,
+    }
+}
+
 /// Single-owner physical conservation bound on `cold_reclaimable` when the OS
 /// cannot isolate this process's own inactive anonymous pages (`own_cold == None`,
-/// e.g. macOS) and this process holds unwired/pageable resident memory
-/// (`pageable_resident > 0`):
-/// - subtracts our own unwired idle caches (`own_idle`, bounded by
-///   `pageable_resident`);
-/// - bounds the remainder by `immediate_used - resident` (the maximum resident
-///   RAM other processes can physically occupy), so our own unwired/lapsed
-///   pages on XNU's inactive queue are never credited as free supply or push
-///   `used = total - supply` below `resident` (#614).
+/// e.g. macOS):
+/// - subtracts our own known-pageable idle caches (`own_idle.min(pageable_resident)`);
+/// - unconditionally bounds the remainder by
+///   `immediate_used.saturating_sub(resident.saturating_add(stored))` (the
+///   maximum resident RAM outside our own uncompressed resident pages and our
+///   own compressed-store occupancy that other processes can physically occupy).
+///
+/// Enforcing this bound unconditionally (including when `pageable_resident == 0`)
+/// prevents both 1 s `host_statistics64` snapshot skew against live
+/// `vm.page_free_count` / `vm.page_pageable_external_count` and masked-lapse
+/// own pages in `inactive_count` from pushing `used = total - supply` below
+/// `resident`, while genuine accounting errors (`resident > immediate_used`)
+/// still produce `max_others_resident == 0` and report `accounting_violations`
+/// (#614).
 pub(crate) fn reconcile_unobserved_cold_supply(
     cold_reclaimable: u64,
     immediate_used: u64,
     resident: u64,
+    stored: u64,
     pageable_resident: u64,
     own_idle: u64,
 ) -> u64 {
-    let mut supply = cold_reclaimable.saturating_sub(own_idle.min(pageable_resident));
-    if pageable_resident > 0 {
-        let max_others_resident = immediate_used.saturating_sub(resident);
-        supply = supply.min(max_others_resident);
-    }
-    supply
+    let supply = cold_reclaimable.saturating_sub(own_idle.min(pageable_resident));
+    let max_others_resident = immediate_used.saturating_sub(resident.saturating_add(stored));
+    supply.min(max_others_resident)
 }

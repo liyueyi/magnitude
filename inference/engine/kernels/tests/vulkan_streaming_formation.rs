@@ -332,7 +332,18 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                 const OP_FUNCTION_END: u32 = 56;
                 const OP_FUNCTION_CALL: u32 = 57;
                 const OP_VARIABLE: u32 = 59;
+                const OP_LOAD: u32 = 61;
+                const OP_STORE: u32 = 62;
+                const OP_ACCESS_CHAIN: u32 = 65;
+                const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
+                const OP_PTR_ACCESS_CHAIN: u32 = 67;
                 const OP_DECORATE: u32 = 71;
+                const STORAGE_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
+                const SCOPE_DEVICE: u32 = 1;
+                const MEM_ALIGNED: u32 = 0x02;
+                const MEM_MAKE_POINTER_AVAILABLE: u32 = 0x08;
+                const MEM_MAKE_POINTER_VISIBLE: u32 = 0x10;
+                const MEM_NON_PRIVATE_POINTER: u32 = 0x20;
                 const OP_CONTROL_BARRIER: u32 = 224;
                 const OP_MEMORY_BARRIER: u32 = 225;
                 const OP_ATOMIC_LOAD: u32 = 227;
@@ -388,6 +399,14 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                     let mut workgroup_vars = Vec::<(u32, u32)>::new();
                     let mut int32_types = std::collections::HashSet::new();
                     let mut u32_constants = std::collections::HashMap::new();
+                    let mut psb_ptr_types = std::collections::HashSet::<u32>::new();
+                    let mut psb_ptrs = std::collections::HashSet::<u32>::new();
+                    let mut device_coherent_loads = 0usize;
+                    let mut device_coherent_stores = 0usize;
+                    let mut non_private_loads = 0usize;
+                    let mut non_private_stores = 0usize;
+                    let mut qf_loads = 0usize;
+                    let mut qf_stores = 0usize;
                     let mut at = 5;
                     let mut saw_vmm = false;
                     let mut saw_num_workgroups = false;
@@ -433,6 +452,55 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                             }
                             OP_TYPE_POINTER if words >= 4 => {
                                 ptr_types.insert(module[at + 1], (module[at + 2], module[at + 3]));
+                                if module[at + 2] == STORAGE_PHYSICAL_STORAGE_BUFFER {
+                                    psb_ptr_types.insert(module[at + 1]);
+                                }
+                            }
+                            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN | OP_PTR_ACCESS_CHAIN
+                                if words >= 4 && psb_ptr_types.contains(&module[at + 1]) =>
+                            {
+                                psb_ptrs.insert(module[at + 2]);
+                            }
+                            OP_LOAD if words >= 5 && psb_ptrs.contains(&module[at + 3]) => {
+                                let mem_operands = module[at + 4];
+                                if (mem_operands & MEM_NON_PRIVATE_POINTER) != 0 {
+                                    non_private_loads += 1;
+                                    if (mem_operands & MEM_MAKE_POINTER_VISIBLE) != 0 {
+                                        let mut op_idx = at + 5;
+                                        if (mem_operands & MEM_ALIGNED) != 0 {
+                                            op_idx += 1;
+                                        }
+                                        if (mem_operands & MEM_MAKE_POINTER_AVAILABLE) != 0 {
+                                            op_idx += 1;
+                                        }
+                                        if op_idx < at + words {
+                                            match u32_constants.get(&module[op_idx]).copied() {
+                                                Some(SCOPE_DEVICE) => device_coherent_loads += 1,
+                                                Some(SCOPE_QUEUE_FAMILY) => qf_loads += 1,
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            OP_STORE if words >= 4 && psb_ptrs.contains(&module[at + 1]) => {
+                                let mem_operands = module[at + 3];
+                                if (mem_operands & MEM_NON_PRIVATE_POINTER) != 0 {
+                                    non_private_stores += 1;
+                                    if (mem_operands & MEM_MAKE_POINTER_AVAILABLE) != 0 {
+                                        let mut op_idx = at + 4;
+                                        if (mem_operands & MEM_ALIGNED) != 0 {
+                                            op_idx += 1;
+                                        }
+                                        if op_idx < at + words {
+                                            match u32_constants.get(&module[op_idx]).copied() {
+                                                Some(SCOPE_DEVICE) => device_coherent_stores += 1,
+                                                Some(SCOPE_QUEUE_FAMILY) => qf_stores += 1,
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             OP_CONSTANT if words >= 4 && int32_types.contains(&module[at + 1]) => {
                                 u32_constants.insert(module[at + 2], module[at + 3]);
@@ -599,6 +667,15 @@ fn vulkan_vmm_routed_output_and_streaming_land_form_for_amd_and_radv() {
                                 entry.symbol
                             ));
                         }
+                    }
+                    if (entry.symbol == "routed_output_project"
+                        || entry.symbol.starts_with("routed_output_gathered"))
+                        && (device_coherent_loads == 0 || device_coherent_stores == 0)
+                    {
+                        return Verdict::Failed(format!(
+                            "[{label}] {} coherent scratch operands: non_private_loads={non_private_loads} device_loads={device_coherent_loads} qf_loads={qf_loads} non_private_stores={non_private_stores} device_stores={device_coherent_stores} qf_stores={qf_stores}",
+                            entry.symbol
+                        ));
                     }
                     if !target.inline_calls && function_calls == 0 {
                         return Verdict::Failed(format!(
@@ -993,6 +1070,7 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
             const OP_TYPE_POINTER: u32 = 32;
             const OP_CONSTANT: u32 = 43;
             const OP_LOAD: u32 = 61;
+            const OP_STORE: u32 = 62;
             const OP_ACCESS_CHAIN: u32 = 65;
             const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
             const OP_PTR_ACCESS_CHAIN: u32 = 67;
@@ -1000,11 +1078,13 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
             const CAP_FLOAT16: u32 = 9;
             const STORAGE_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
             const SCOPE_DEVICE: u32 = 1;
+            const SCOPE_QUEUE_FAMILY: u32 = 5;
             const MEM_ALIGNED: u32 = 0x02;
             const MEM_MAKE_POINTER_AVAILABLE: u32 = 0x08;
             const MEM_MAKE_POINTER_VISIBLE: u32 = 0x10;
             const MEM_NON_PRIVATE_POINTER: u32 = 0x20;
             const COHERENT_LOAD_OPERANDS: u32 = MEM_MAKE_POINTER_VISIBLE | MEM_NON_PRIVATE_POINTER;
+            const COHERENT_STORE_OPERANDS: u32 = MEM_MAKE_POINTER_AVAILABLE | MEM_NON_PRIVATE_POINTER;
 
             for entry in &formation.program.entries {
                 let module = match seismic_vulkan::formation::form(
@@ -1030,6 +1110,8 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
                 let mut psb_ptr_types = HashSet::<u32>::new();
                 let mut psb_ptrs = HashSet::<u32>::new();
                 let mut device_coherent_loads = 0usize;
+                let mut device_coherent_stores = 0usize;
+                let mut queue_family_coherent_ops = 0usize;
                 while at < module.len() {
                     let words = (module[at] >> 16) as usize;
                     let opcode = module[at] & 0xffff;
@@ -1069,10 +1151,28 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
                                 if (mem_operands & MEM_MAKE_POINTER_AVAILABLE) != 0 {
                                     op_idx += 1;
                                 }
-                                if op_idx < at + words
-                                    && u32_constants.get(&module[op_idx]).copied() == Some(SCOPE_DEVICE)
-                                {
-                                    device_coherent_loads += 1;
+                                if op_idx < at + words {
+                                    match u32_constants.get(&module[op_idx]).copied() {
+                                        Some(SCOPE_DEVICE) => device_coherent_loads += 1,
+                                        Some(SCOPE_QUEUE_FAMILY) => queue_family_coherent_ops += 1,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        OP_STORE if words >= 4 && psb_ptrs.contains(&module[at + 1]) => {
+                            let mem_operands = module[at + 3];
+                            if (mem_operands & COHERENT_STORE_OPERANDS) == COHERENT_STORE_OPERANDS {
+                                let mut op_idx = at + 4;
+                                if (mem_operands & MEM_ALIGNED) != 0 {
+                                    op_idx += 1;
+                                }
+                                if op_idx < at + words {
+                                    match u32_constants.get(&module[op_idx]).copied() {
+                                        Some(SCOPE_DEVICE) => device_coherent_stores += 1,
+                                        Some(SCOPE_QUEUE_FAMILY) => queue_family_coherent_ops += 1,
+                                        _ => {}
+                                    }
                                 }
                             }
                         }
@@ -1086,11 +1186,37 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
                         entry.symbol
                     ));
                 }
-                let is_sited_combine =
-                    entry.symbol == "routed_output_combine" || entry.symbol == "routed_down_sited";
-                if is_sited_combine && device_coherent_loads == 0 {
+                if queue_family_coherent_ops > 0 {
                     return Verdict::Failed(format!(
-                        "[POLARIS_RADV] {} missing Device-scope MakePointerVisible|NonPrivatePointer OpLoad for site_output",
+                        "[POLARIS_RADV] {} emitted {queue_family_coherent_ops} QueueFamily-scope coherent PhysicalStorageBuffer ops (use member `devicecoherent` instead of block-level `coherent`)",
+                        entry.symbol
+                    ));
+                }
+                let needs_device_coherent_loads = matches!(
+                    entry.symbol.as_str(),
+                    "routed_output_combine"
+                        | "routed_down_sited"
+                        | "routed_stage_host"
+                        | "routed_round"
+                        | "routed_land"
+                        | "routed_copy"
+                        | "routed_pass_map"
+                        | "routed_seed_commit"
+                        | "attention_prefill_list"
+                );
+                if needs_device_coherent_loads && device_coherent_loads == 0 {
+                    return Verdict::Failed(format!(
+                        "[POLARIS_RADV] {} missing Device-scope MakePointerVisible|NonPrivatePointer OpLoad",
+                        entry.symbol
+                    ));
+                }
+                let needs_device_coherent_stores = matches!(
+                    entry.symbol.as_str(),
+                    "routed_stage_host" | "routed_pass_map" | "routed_seed_commit" | "attention_prefill_list"
+                );
+                if needs_device_coherent_stores && device_coherent_stores == 0 {
+                    return Verdict::Failed(format!(
+                        "[POLARIS_RADV] {} missing Device-scope MakePointerAvailable|NonPrivatePointer OpStore",
                         entry.symbol
                     ));
                 }
@@ -1109,6 +1235,8 @@ fn vulkan_sited_devicecoherent_and_polaris_radv_iq3xxs_formation() {
         request("routed_output_sited", &[("A", b)], &[("H", 2560), ("SN", 4), ("IN", 4), ("K", 8)]),
         request("routed_down_sited", &[("A", b), ("R", f)], &[("H", 2560), ("K", 8)]),
         request("routed_copy", &[("U", w)], &[]),
+        request("routed_pass_map", &[], &[]),
+        request("routed_seed_commit", &[], &[("X", 64)]),
         request("routed_stage_host", &[("UG", w), ("UU", w), ("UD", w)], &[("K", 8)]),
         request("routed_round", &[("SG", g), ("SU", g), ("SD", g), ("UG", w), ("UU", w), ("UD", w)], &[]),
         request("routed_land", &[("SG", g), ("SU", g), ("SD", g), ("UG", w), ("UU", w), ("UD", w), ("A", b)], &[("K", 8)]),

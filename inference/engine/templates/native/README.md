@@ -214,6 +214,31 @@ into `{"type": "image"}` (#520). When typed `media_marker` parts carry custom ou
 substitutes each template-emitted image placeholder with its sentinel in prompt order, and unmasks
 literal text verbatim.
 
+Patch 0045 composes `response_format` (`json_schema` and `json_object`) with `tools` across all 17
+C++ format builders (the 16 specialized handlers and the generic differential autoparser) (#644).
+Under `tool_choice == NONE` (or without tools), turns remain `reasoning? + response_format`; under
+`tool_choice == REQUIRED`, turns require `reasoning? + tool_calls(1+)` with no `response_format`,
+free-text preamble, or unclosed reasoning (and the autoparser leaves `grammar` empty instead of
+falling back to a `response_format`-only grammar when the template lacks tool support); under
+`tool_choice == AUTO` with a JSON output schema, turns compose `reasoning? + (tool_calls(1+) |
+response_format)` with no free-text preamble or unclosed reasoning, preserving zero character
+lexemes and monotonic byte-by-byte streaming. It adds standalone and composed `response_format`
+support to the five handlers that previously lacked it (`muse-glimmer.cpp`, `kimi-k2.cpp`,
+`kimi-k3.cpp`, `functionary-v3-2.cpp`, `gigachat-v3.cpp`), standardizes `has_json_schema(inputs)`
+in `common/parsers/parsers.h` so empty `{}` schemas are handled uniformly, fences the
+`response_format` branch for bare-JSON `JSON_NATIVE` autoparser templates (`trigger_marker.empty()`)
+to eliminate GBNF overlap and streaming retraction, omits redundant leading `space` in
+`standard_json_tools` when `section_start` is empty and redundant adjacent `space`/recipient
+wildcards in `muse-glimmer.cpp`, aligns Gemma 4's `REQUIRED` PEG parser with its GBNF, and gates
+DeepSeek V4/V4.1 `response_format` Jinja context injection on `!require_tools`.
+
+Patch 0046 removes redundant trailing/surrounding `space` around greedy `until`/`until_one_of`
+scanners in `qwen3-coder.cpp`, `deepseek.cpp`, `gigachat-v3.cpp`, and `minicpm5.cpp`, and filters
+subsumed superstring delimiters in `gbnf_excluding_grammar` (`common/peg-parser.cpp`). Appending
+`space` after a scanner that already matches all whitespace (or keeping a superstring delimiter
+starting with `\n\n` alongside its suffix) creates an ambiguous whitespace DFA state that defeats
+llguidance's `bias_cache` and `SlicedBiasComputer` on every whitespace/content transition.
+
 To refresh the extraction, use the provenance record and patch series in a maintainer workflow,
 then check in the resulting patched sources. Source preparation is deliberately not part of a
 consumer build.
