@@ -227,15 +227,19 @@ impl Stores {
         self.record_bytes[group].len()
     }
 
-    /// Permute backed slots of `group` at a quiet step boundary (`steps_idle()`).
-    pub(in crate::experts) fn permute_slots(
+    /// Permute backed slots of `group` at a quiet step boundary (`steps_idle()`),
+    /// polling `stop` between bounded copy waves and returning the exact
+    /// `(from_slot, to_slot)` moves physically completed on the device.
+    pub(in crate::experts) fn permute_slots_until(
         &self,
         group: usize,
         moves: &[(usize, usize)],
         scratch_slot: Option<usize>,
         charges: &seismic::Charges,
-    ) -> Result<(), TensorError> {
-        self.group(group).permute_slots(moves, scratch_slot, charges)
+        stop: &AtomicBool,
+    ) -> Result<Vec<(usize, usize)>, TensorError> {
+        self.group(group)
+            .permute_slots_until(moves, scratch_slot, charges, stop)
     }
 
     /// Alias `count` tail decode-stage scratch slots starting at `start_slot`
@@ -471,6 +475,16 @@ pub(super) struct Commitment {
     /// A shrink begun beside a running chain the domain has not yet taken
     /// ([`ExpertBank::take_running_begun`]).
     pub(super) running: Option<RunningBegun>,
+    /// `(bank_slots, host_slots)` at which serving rehome deferred solely
+    /// because `allow_disk_fill` was `false` (active request decode) and
+    /// missing experts remained on disk; suppresses redundant spawns on every
+    /// flight boundary until idle (`allow_disk_fill == true`) or slots change.
+    pub(super) rehome_deferred_disk: Option<(u64, u64)>,
+    /// Structured headroom/capacity pause recorded when the most recent rehome
+    /// paused for live UMA slab-fault supply pressure or a transient capacity
+    /// refusal; cleared once all blocking conditions recover or bank slots
+    /// change.
+    pub(super) rehome_headroom_block: Option<super::RehomeHeadroomBlock>,
     /// Serializes concurrent [`ShrinkRequest::SyncReclaim`] calls on this tier
     /// outside the commitment lock. Never acquired by domain resize methods.
     reclaim_lock: Arc<Mutex<()>>,
@@ -478,7 +492,14 @@ pub(super) struct Commitment {
 
 impl Commitment {
     pub(super) fn new(slots: Arc<AtomicU64>) -> Self {
-        Self { slots, resize: TierResize::Idle, running: None, reclaim_lock: Arc::new(Mutex::new(())) }
+        Self {
+            slots,
+            resize: TierResize::Idle,
+            running: None,
+            rehome_deferred_disk: None,
+            rehome_headroom_block: None,
+            reclaim_lock: Arc::new(Mutex::new(())),
+        }
     }
 
     /// Whether a resize or synchronous reclaim is active on this tier until an
@@ -495,6 +516,77 @@ impl Commitment {
             &self.resize,
             TierResize::Growing { growing, backing: true } if !growing.is_done()
         )
+    }
+
+    /// Apply the completed outcome of [`TierResize::Rehoming`], transitioning
+    /// back to [`TierResize::Idle`] on `Ok` (recording any structured
+    /// [`super::RehomeHeadroomBlock`] or active-decode disk deferral) or to
+    /// [`TierResize::Broken`] on a genuine non-capacity `Err`.
+    pub(super) fn finish_rehome(
+        &mut self,
+        host_slots: u64,
+        outcome: Result<super::RehomeOutcome, String>,
+    ) -> Result<bool, String> {
+        match outcome {
+            Ok(outcome) => {
+                let slots = self.slots.load(Ordering::Acquire);
+                if outcome.deferred_for_disk && !outcome.changed {
+                    self.rehome_deferred_disk = Some((slots, host_slots));
+                } else {
+                    self.rehome_deferred_disk = None;
+                }
+                self.rehome_headroom_block = outcome.headroom_block;
+                self.resize = TierResize::Idle;
+                Ok(outcome.changed || outcome.headroom_block.is_some())
+            }
+            Err(reason) => {
+                self.resize = TierResize::Broken(reason.clone());
+                Err(reason)
+            }
+        }
+    }
+
+    /// Check whether any standing [`Self::rehome_headroom_block`] has cleared
+    /// (requiring fresh ledger readings and sufficient unclaimed transient room
+    /// for contract capacity refusals, plus live UMA slab-fault headroom when
+    /// `uma_slab_fault` is set), clearing the block only once every condition
+    /// passes so rehome never hot-spins.
+    pub(super) fn check_rehome_headroom_gate(
+        &mut self,
+        device: &seismic::Device,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+        tiered: bool,
+        allow_disk: bool,
+    ) -> bool {
+        let Some(block) = self.rehome_headroom_block else {
+            return true;
+        };
+        if block.uma_slab_fault {
+            if !allow_disk {
+                return false;
+            }
+            if !tiered {
+                const REHOME_DISK_BATCH_BYTES: u64 = 16 * 1024 * 1024;
+                let sample = device.host_sample();
+                if !ledgers
+                    .of(BankTier::Bank)
+                    .estimate()
+                    .allows_uma_slab_fault(&sample, block.required_bytes.max(REHOME_DISK_BATCH_BYTES))
+                {
+                    return false;
+                }
+            }
+        }
+        if let Some(contract) = block.contract {
+            let ledger = ledgers.of_contract(device, contract);
+            if ledger.readings() <= block.blocked_readings
+                || ledger.estimate().unclaimed_transient_room() < block.required_bytes
+            {
+                return false;
+            }
+        }
+        self.rehome_headroom_block = None;
+        true
     }
 }
 
@@ -513,6 +605,22 @@ pub(super) struct HostTier {
     pub(super) last_resize: Option<crate::domain::BankResize>,
 }
 
+/// In-flight background home rehoming / missing-expert fill executing on
+/// [`ExpertBank::resize_thread`].
+pub(super) struct Rehoming {
+    /// Set to preempt background rehoming at the next `from_host` or
+    /// `<= 16 MiB` `from_disk` batch before committing partial progress.
+    pub(super) stop: Arc<AtomicBool>,
+    pub(super) done: Done<Result<super::RehomeOutcome, String>>,
+}
+
+impl Rehoming {
+    pub(super) fn ended(&self) -> Option<Result<super::RehomeOutcome, String>> {
+        let (outcome, _at) = self.done.lock().expect("bank rehome outcome").take()?;
+        Some(outcome)
+    }
+}
+
 /// Unified resize state machine for one bank tier (`BankTier::Bank` or
 /// `BankTier::Host`), replacing the separate `Resize` enum and `reclaiming`
 /// flag so illegal combinations (e.g. concurrent `Growing` + `Reclaiming`)
@@ -527,6 +635,9 @@ pub(super) enum TierResize {
     /// Growing on the tier's `StorageThread` under an active ledger backing
     /// grant (`backing == true` for initial post-load host-tier backing).
     Growing { growing: Growing, backing: bool },
+    /// Background idle-boundary home rehoming and missing-expert fill running
+    /// on the bank's `StorageThread` with per-batch preemption.
+    Rehoming(Rehoming),
     /// In-flight chain eviction awaiting submission of `after` block
     /// (Compiler Invariant #2 / `StepGraph` page protocol).
     RetiringInFlight(Retiring),
@@ -539,6 +650,7 @@ pub(super) enum TierResize {
 /// In-flight state preempted when entering [`TierResize::Reclaiming`].
 struct ReclaimPreempt {
     growing: Option<(Growing, bool)>,
+    rehoming: Option<Rehoming>,
     retiring: Option<Retiring>,
 }
 
@@ -563,8 +675,9 @@ impl TierResize {
         }
     }
 
-    /// Enter [`Self::Reclaiming`], returning any stopped in-flight growth and
-    /// any pending in-flight retiring shrink to flush outside the lock.
+    /// Enter [`Self::Reclaiming`], returning any stopped in-flight growth,
+    /// in-flight background rehome, and any pending in-flight retiring shrink
+    /// to flush outside the lock.
     fn enter_reclaiming(&mut self) -> Result<ReclaimPreempt, String> {
         match std::mem::replace(self, Self::Reclaiming { pending_report: None }) {
             Self::Broken(reason) => {
@@ -574,16 +687,19 @@ impl TierResize {
             Self::Reclaiming { .. } => {
                 panic!("invariant violated: concurrent tier reclaim despite reclaim_lock");
             }
-            Self::Idle => Ok(ReclaimPreempt { growing: None, retiring: None }),
+            Self::Idle => Ok(ReclaimPreempt { growing: None, rehoming: None, retiring: None }),
             Self::Completed(report) => {
                 *self = Self::Reclaiming { pending_report: Some(report) };
-                Ok(ReclaimPreempt { growing: None, retiring: None })
+                Ok(ReclaimPreempt { growing: None, rehoming: None, retiring: None })
             }
             Self::Growing { growing, backing } => {
-                Ok(ReclaimPreempt { growing: Some((growing, backing)), retiring: None })
+                Ok(ReclaimPreempt { growing: Some((growing, backing)), rehoming: None, retiring: None })
+            }
+            Self::Rehoming(rehoming) => {
+                Ok(ReclaimPreempt { growing: None, rehoming: Some(rehoming), retiring: None })
             }
             Self::RetiringInFlight(retiring) => {
-                Ok(ReclaimPreempt { growing: None, retiring: Some(retiring) })
+                Ok(ReclaimPreempt { growing: None, rehoming: None, retiring: Some(retiring) })
             }
         }
     }
@@ -1096,6 +1212,9 @@ impl ExpertBank {
         }
         let mut changed = false;
         let mut refused = false;
+        if self.advance_rehome()? {
+            changed = true;
+        }
         if let Some(resized) = self.advance()? {
             if matches!(
                 resized,
@@ -1137,10 +1256,11 @@ impl ExpertBank {
         }
         let counts = &self.counts;
         let at = self.slots();
-        if self.needs_rehome() && self.watcher.shared().in_gap() {
-            if self.rehome_and_fill_homes(ledgers, allow_grow).map_err(DomainError::invariant)? {
-                changed = true;
-            }
+        if self.needs_rehome()
+            && self.watcher.shared().in_gap()
+            && self.begin_rehome(ledgers, allow_grow, make_wake())?
+        {
+            return Ok(LiveBankStep::Running);
         }
         let mut targets = Vec::with_capacity(2);
         if !self.plan.resident {
@@ -1159,6 +1279,7 @@ impl ExpertBank {
             );
             let bank_block = self.plan.tier_block_bytes(BankTier::Bank);
             let floor = counts.floor();
+            let bank_bound = if self.all_whole_published() { at } else { self.plan.ceiling };
             targets.push(crate::experts::derived::HoldingTarget {
                 holding: BankHolding::Experts,
                 tier: BankTier::Bank,
@@ -1172,7 +1293,7 @@ impl ExpertBank {
                     bank_block,
                     floor,
                     self.plan.ceiling,
-                    self.plan.ceiling,
+                    bank_bound,
                 ),
                 charge: Box::new(move |slots| counts.resident_charge(slots)),
             });
@@ -1198,7 +1319,7 @@ impl ExpertBank {
                     host_block,
                     ceiling,
                     bound,
-                    self.plan.whole_at(at) && self.all_whole_published(),
+                    self.all_whole_published(),
                 ),
                 charge: Box::new(move |slots| counts.host_charge(slots)),
             });
@@ -1324,13 +1445,13 @@ impl ExpertBank {
         if !self.is_serving() {
             return false;
         }
-        if self.resizing() || self.host_growing() || self.host_backing() || self.needs_rehome() {
+        if self.resizing() || self.host_growing() || self.host_backing() || (self.needs_rehome() && !self.rehome_headroom_blocked()) {
             return true;
         }
         if !self.plan.resident {
             let at = self.slots();
             let floor = self.counts.floor();
-            if at < self.plan.ceiling
+            if (!self.all_whole_published() && at < self.plan.ceiling)
                 || (at > floor && ledgers.of(BankTier::Bank).store() != seismic::StoreIdentity::HostRam)
             {
                 return true;
@@ -1338,7 +1459,7 @@ impl ExpertBank {
         }
         if let Some((host, ceiling)) = self.host_tier() {
             let sat = self.counts.host_saturation_at(self.slots()).min(ceiling);
-            if !self.plan.whole_at(self.slots()) && host < sat {
+            if !self.all_whole_published() && !self.plan.whole_at(self.slots()) && host < sat {
                 return true;
             }
         }
@@ -1411,7 +1532,7 @@ impl ExpertBank {
             ));
         }
         if !self.has_planned_host_tier()
-            || (self.plan.whole_at(self.slots()) && self.all_whole_published())
+            || self.all_whole_published()
             || self.host_backing_started.swap(true, Ordering::AcqRel)
         {
             return Ok(());
@@ -1864,15 +1985,18 @@ impl ExpertBank {
         Growing { from, charged, decided, stop, done }
     }
 
-    /// End a running growth of the holdings in `tier` storage at its next
-    /// slot ([`Growing::stop`]): a shrink of that store waits for it no
-    /// longer than that slot's claims. The host tier's backing is its
-    /// growth.
+    /// End a running growth or background rehome of the holdings in `tier`
+    /// storage at its next slot/batch: a shrink of that store waits for it no
+    /// longer than that slot/batch. The host tier's backing is its growth.
     pub(super) fn stop_growth(&self, tier: BankTier) {
-        let stop = |resize: &TierResize| {
-            if let TierResize::Growing { growing, .. } = resize {
+        let stop = |resize: &TierResize| match resize {
+            TierResize::Growing { growing, .. } => {
                 growing.stop.store(true, Ordering::Release);
             }
+            TierResize::Rehoming(rehoming) => {
+                rehoming.stop.store(true, Ordering::Release);
+            }
+            _ => {}
         };
         match tier {
             BankTier::Bank => stop(&self.commitment().resize),
@@ -1884,6 +2008,141 @@ impl ExpertBank {
         }
         // A growth waiting between its slots on a hold looks again.
         self.watcher.shared().events().notify();
+    }
+
+    /// Non-blocking preemption signal for any background idle rehome running
+    /// on [`Self::resize_thread`] (called on new request admission or memory
+    /// pressure so the worker stops at the current `<= 16 MiB` batch boundary).
+    pub(crate) fn stop_rehome(&self) {
+        if let TierResize::Rehoming(rehoming) = &self.commitment().resize {
+            rehoming.stop.store(true, Ordering::Release);
+            self.watcher.shared().events().notify();
+        }
+    }
+
+    /// Stop any background idle rehome running on [`Self::resize_thread`] and
+    /// wait for it to commit partial progress and release `watcher.rehoming`
+    /// before starting a new GPU flight or changing chain places.
+    pub(crate) fn stop_rehome_and_wait(&self) -> Result<(), String> {
+        let done = {
+            let commitment = self.commitment();
+            if let TierResize::Rehoming(rehoming) = &commitment.resize {
+                rehoming.stop.store(true, Ordering::Release);
+                Some(rehoming.done.clone())
+            } else {
+                None
+            }
+        };
+        let Some(done) = done else {
+            return Ok(());
+        };
+        self.watcher.shared().events().notify();
+        done.wait_ready();
+        let mut commitment = self.commitment();
+        match &commitment.resize {
+            TierResize::Rehoming(rehoming) => match rehoming.ended() {
+                Some(outcome) => commitment.finish_rehome(self.host_slots(), outcome).map(|_| ()),
+                None => Ok(()),
+            },
+            TierResize::Broken(reason) => Err(reason.clone()),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn rehome_headroom_blocked(&self) -> bool {
+        self.commitment().rehome_headroom_block.is_some()
+    }
+
+    /// Whether a serving-time background rehome wants a flight gap right now
+    /// (suppresses unnecessary pipeline breaks when active-decode disk fill is
+    /// already known to be deferred at the current slot counts or headroom /
+    /// capacity is currently blocked).
+    pub(super) fn rehome_wants_gap(&self) -> bool {
+        if !self.needs_rehome() || (self.plan.tiered() && self.host_growing()) {
+            return false;
+        }
+        let commitment = self.commitment();
+        if commitment.resizing() || commitment.rehome_headroom_block.is_some() {
+            return false;
+        }
+        let slots = commitment.slots.load(Ordering::Acquire);
+        let host_slots = self.host_slots();
+        commitment.rehome_deferred_disk != Some((slots, host_slots))
+    }
+
+    /// Whether [`Self::begin_rehome`] would launch background rehome work now
+    /// (checked before consuming a one-shot [`CompletionWake`]).
+    pub(super) fn can_begin_rehome(
+        &self,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+        allow_disk_fill: bool,
+    ) -> bool {
+        if !self.needs_rehome() || !self.watcher.shared().in_gap() {
+            return false;
+        }
+        let allow_disk = allow_disk_fill && !(self.plan.tiered() && self.host_growing());
+        let mut commitment = self.commitment();
+        if commitment.resizing() {
+            return false;
+        }
+        if matches!(commitment.resize, TierResize::Broken(_)) {
+            return true;
+        }
+        let slots = commitment.slots.load(Ordering::Acquire);
+        let host_slots = self.host_slots();
+        if !allow_disk && commitment.rehome_deferred_disk == Some((slots, host_slots)) {
+            return false;
+        }
+        commitment.check_rehome_headroom_gate(&self.device, ledgers, self.plan.tiered(), allow_disk)
+    }
+
+    /// Start background idle-boundary home rehoming and missing-expert fill on
+    /// [`Self::resize_thread`] (`TierResize::Rehoming`), returning immediately
+    /// (`0 ms` on the scheduler owner thread) and completing `wake` once the
+    /// pass finishes or is preempted.
+    pub(crate) fn begin_rehome(
+        &self,
+        ledgers: &crate::memory::ledger::DeviceLedgers,
+        allow_disk_fill: bool,
+        wake: CompletionWake,
+    ) -> Result<bool, DomainError> {
+        if !self.can_begin_rehome(ledgers, allow_disk_fill) {
+            return Ok(false);
+        }
+        let allow_disk = allow_disk_fill && !(self.plan.tiered() && self.host_growing());
+        let work = self.rehome_work();
+        let mut commitment = self.commitment();
+        if let TierResize::Broken(reason) = &commitment.resize {
+            return Err(DomainError::invariant(reason.clone()));
+        }
+        if commitment.resizing() {
+            return Ok(false);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let ledgers = ledgers.clone();
+        let done = self.resize_thread.run(wake, move || {
+            super::execute_rehome(&work, &ledgers, allow_disk, &stopping)
+        });
+        commitment.resize = TierResize::Rehoming(Rehoming { stop, done });
+        Ok(true)
+    }
+
+    /// Harvest a completed background [`TierResize::Rehoming`] pass, returning
+    /// `Ok(true)` when experts moved/loaded or UMA headroom paused the fill
+    /// (signalling the owner to take a fresh memory reading and re-value
+    /// caches).
+    pub(crate) fn advance_rehome(&self) -> Result<bool, DomainError> {
+        let mut commitment = self.commitment();
+        let TierResize::Rehoming(rehoming) = &commitment.resize else {
+            return Ok(false);
+        };
+        let Some(outcome) = rehoming.ended() else {
+            return Ok(false);
+        };
+        commitment
+            .finish_rehome(self.host_slots(), outcome)
+            .map_err(DomainError::invariant)
     }
 
     /// Drain settled blocks owed to the OS/driver from `stores`'s pool at a
@@ -2071,6 +2330,8 @@ impl ExpertBank {
             Some(Ok((grown, spent))) => {
                 let slots = commitment.slots.load(Ordering::Acquire);
                 tracing::info!("the expert bank's growth ended at {slots} slots, {spent}: {grown:?}");
+                commitment.rehome_headroom_block = None;
+                commitment.rehome_deferred_disk = None;
                 commitment.resize = TierResize::Idle;
                 Ok(Some(grown))
             }
@@ -2239,9 +2500,16 @@ impl ExpertBank {
                     if let TierResize::Broken(reason) = &commitment.resize {
                         return Err(DomainError::invariant(reason.clone()));
                     }
+                    if let TierResize::Rehoming(rehoming) = &commitment.resize {
+                        rehoming.stop.store(true, Ordering::Release);
+                        self.watcher.shared().events().notify();
+                        return Ok(BankStep::Running);
+                    }
                     if commitment.resizing() {
                         return Ok(BankStep::Running);
                     }
+                    commitment.rehome_headroom_block = None;
+                    commitment.rehome_deferred_disk = None;
                     let (from, charged) = (commitment.slots.load(Ordering::Acquire), stores.charged());
                     let Some(Evicted { slots, records, trip, .. }) =
                         self.watcher.shared().shrink(evicting, candidates, None).map_err(DomainError::invariant)?
@@ -2402,10 +2670,16 @@ impl ExpertBank {
                 }
 
                 // 1. Transition the tier into `TierResize::Reclaiming`,
-                //    stopping any in-flight `Growing` and capturing any
-                //    `RetiringInFlight` to flush outside the commitment lock.
-                let ReclaimPreempt { growing: stopped, retiring } = match tier {
-                    BankTier::Bank => self.commitment().resize.enter_reclaiming().map_err(|r| ShrinkError::Reclaim(ReclaimError::Invariant(r)))?,
+                //    stopping any in-flight `Growing` or `Rehoming` and
+                //    capturing any `RetiringInFlight` to flush outside the
+                //    commitment lock.
+                let ReclaimPreempt { growing: stopped, rehoming: stopped_rehome, retiring } = match tier {
+                    BankTier::Bank => {
+                        let mut commitment = self.commitment();
+                        commitment.rehome_headroom_block = None;
+                        commitment.rehome_deferred_disk = None;
+                        commitment.resize.enter_reclaiming().map_err(|r| ShrinkError::Reclaim(ReclaimError::Invariant(r)))?
+                    }
                     BankTier::Host => {
                         let Some(mut host) = self.host() else {
                             return Ok(ShrinkOutcome::Reclaimed(ReclaimOutcome::AtFloor));
@@ -2414,6 +2688,16 @@ impl ExpertBank {
                     }
                 };
                 let _reclaiming = ReclaimGuard { bank: self, tier };
+
+                if let Some(rehoming) = stopped_rehome {
+                    rehoming.stop.store(true, Ordering::Release);
+                    self.watcher.shared().events().notify();
+                    let (outcome, _) = rehoming.done.wait();
+                    if let Err(reason) = outcome {
+                        self.commitment().resize = TierResize::Broken(reason.clone());
+                        return Err(ShrinkError::Reclaim(ReclaimError::Invariant(reason)));
+                    }
+                }
 
                 if let Some((growing, was_backing)) = stopped {
                     growing.stop.store(true, Ordering::Release);
@@ -2489,26 +2773,18 @@ impl ExpertBank {
                 while total_returned < need {
                     passes += 1;
                     let deficit = need - total_returned;
-                    let mut flushed = self
+                    if _traffic.is_none() {
+                        let t_q = Instant::now();
+                        _traffic = Some(self.watcher.shared().hold_traffic());
+                        self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?;
+                        wait_quiet_ms += t_q.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    let flushed = self
                         .cache
                         .changes()
                         .clone()
                         .back(|_| stores.return_freed_sync(deficit))
                         .map_err(|error| ShrinkError::Reclaim(ReclaimError::Invariant(error.to_string())))?;
-                    if flushed == 0 && stores.has_free_block() {
-                        if _traffic.is_none() {
-                            let t_q = Instant::now();
-                            _traffic = Some(self.watcher.shared().hold_traffic());
-                            self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?;
-                            wait_quiet_ms += t_q.elapsed().as_secs_f64() * 1000.0;
-                        }
-                        flushed = self
-                            .cache
-                            .changes()
-                            .clone()
-                            .back(|_| stores.return_freed_sync(deficit))
-                            .map_err(|error| ShrinkError::Reclaim(ReclaimError::Invariant(error.to_string())))?;
-                    }
                     total_returned = total_returned.saturating_add(flushed);
                     if total_returned >= need {
                         break;
@@ -2541,12 +2817,6 @@ impl ExpertBank {
                         break;
                     };
 
-                    if _traffic.is_none() {
-                        let t_q = Instant::now();
-                        _traffic = Some(self.watcher.shared().hold_traffic());
-                        self.watcher.shared().wait_traffic_quiet().map_err(|e| ShrinkError::Reclaim(ReclaimError::Invariant(e)))?;
-                        wait_quiet_ms += t_q.elapsed().as_secs_f64() * 1000.0;
-                    }
                     let evicting = self.evicting(tier);
                     let charged = stores.charged();
                     let Evicted { slots, records, .. } = match sync_reclaim_evict_step(
@@ -3803,5 +4073,196 @@ mod rise_gate_tests {
         );
 
         drop(pool);
+    }
+
+    #[test]
+    fn tier_resize_rehoming_preempts_cleanly_for_reclaim_and_wait_ready() {
+        use super::{Rehoming, TierResize};
+        use crate::CompletionWake;
+        use crate::experts::bank::RehomeOutcome;
+        use crate::storage_thread::StorageThread;
+        use std::time::Duration;
+
+        let thread = StorageThread::start("test-rehome-preempt").expect("storage thread");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = stop.clone();
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_worker = entered.clone();
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_worker = woke.clone();
+
+        let done = thread.run(
+            CompletionWake::new(move || woke_worker.store(true, Ordering::Release)),
+            move || {
+                entered_worker.store(true, Ordering::Release);
+                while !stop_worker.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(RehomeOutcome {
+                    changed: true,
+                    headroom_block: None,
+                    deferred_for_disk: false,
+                })
+            },
+        );
+        let mut resize = TierResize::Rehoming(Rehoming { stop: stop.clone(), done: done.clone() });
+        while !entered.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Entering reclaiming preempts `TierResize::Rehoming` cleanly and yields
+        // its handle so synchronous reclaim can stop and drain it outside lock.
+        let preempt = resize.enter_reclaiming().expect("rehoming enters reclaiming");
+        assert!(matches!(resize, TierResize::Reclaiming { pending_report: None }));
+        let rehoming = preempt.rehoming.expect("rehoming captured for preemption");
+        rehoming.stop.store(true, Ordering::Release);
+        let (outcome, _) = rehoming.done.wait();
+        assert!(outcome.expect("rehome ok").changed);
+        // `wait_ready()` must return immediately even after `done.wait()` already consumed the value.
+        done.wait_ready();
+        resize.finish_reclaiming();
+        assert!(matches!(resize, TierResize::Idle));
+    }
+
+    #[test]
+    fn rehome_upload_capacity_refusal_pauses_without_breaking_bank_or_spinning() {
+        use super::{Commitment, Rehoming, TierResize};
+        use crate::CompletionWake;
+        use crate::experts::bank::{RehomeHeadroomBlock, RehomeOutcome};
+        use crate::memory::ledger::{CacheKind, CommittedKind, DeviceLedgers, Ledgers, LoadShape, PoolClass};
+        use crate::memory::supply::Reading;
+        use crate::storage_thread::StorageThread;
+        use std::num::NonZeroU64;
+        use std::time::{Duration, Instant};
+
+        const MIB: u64 = 1 << 20;
+        const TOTAL: u64 = 32 * MIB;
+        const REQUIRED: u64 = 4 * MIB;
+
+        let catalog = seismic::Devices::discover(&[]).expect("device catalog");
+        let device = crate::test_support::open_backend(&catalog, seismic::BackendName::Cpu)
+            .expect("CPU backend opens");
+        let scope = Ledgers::new();
+        let t0 = Instant::now();
+        let initial = Reading::device(TOTAL, TOTAL, crate::domain::fixtures::NO_LAG);
+        let (ledgers, _) = DeviceLedgers::open_in(
+            &scope,
+            &device,
+            Arc::new(LoadShape { stores: Vec::new() }),
+        )
+        .read_scripted(initial);
+        let upload_ledger = ledgers.of_contract(&device, seismic::Contract::Upload).clone();
+        let _pool = upload_ledger.pool_block(
+            PoolClass::PRIMARY_RECORDS,
+            NonZeroU64::new(MIB).expect("non-zero block"),
+        );
+
+        // Fill the entire 32 MiB budget (16 MiB committed + 16 MiB Bank cache) so
+        // `unclaimed_transient_room() == 0`.
+        let committed = upload_ledger
+            .change(|keeping| {
+                upload_ledger.claim_at(&keeping.claims(), None, CommittedKind::Load, 16 * MIB)
+            })
+            .expect("committed fits");
+        upload_ledger
+            .change(|_| {
+                committed
+                    .entry()
+                    .take(&committed.entry().change(), 16 * MIB, seismic::memory::Wiring::Pageable)
+            })
+            .expect("committed backed");
+        let bank_cache = upload_ledger
+            .cached(CacheKind::Bank, 16 * MIB)
+            .expect("bank cache fits");
+        assert_eq!(upload_ledger.estimate().unclaimed_transient_room(), 0);
+        let blocked_readings = upload_ledger.readings();
+
+        // 1. A background rehome pass that pauses on an Upload capacity refusal
+        //    returns `Ok(RehomeOutcome { headroom_block: Some(...) })`: harvesting
+        //    via `finish_rehome` transitions `TierResize::Rehoming` back to
+        //    `TierResize::Idle` (NEVER `TierResize::Broken`), signals `Ok(true)`
+        //    so the owner takes a fresh reading, and records the block.
+        let thread = StorageThread::start("test-rehome-upload-pause").expect("storage thread");
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = thread.run(CompletionWake::new(|| {}), move || {
+            Ok(RehomeOutcome {
+                changed: false,
+                headroom_block: Some(RehomeHeadroomBlock {
+                    required_bytes: REQUIRED,
+                    contract: Some(seismic::Contract::Upload),
+                    uma_slab_fault: false,
+                    blocked_readings,
+                }),
+                deferred_for_disk: false,
+            })
+        });
+        let mut commitment = Commitment::new(Arc::new(std::sync::atomic::AtomicU64::new(16)));
+        commitment.resize = TierResize::Rehoming(Rehoming { stop, done: done.clone() });
+        done.wait_ready();
+        let outcome = match &commitment.resize {
+            TierResize::Rehoming(rehoming) => rehoming.ended().expect("rehome finished"),
+            _ => unreachable!("just set Rehoming"),
+        };
+        let needs_reading = commitment
+            .finish_rehome(0, outcome)
+            .expect("upload capacity pause must never break the bank");
+        assert!(needs_reading, "headroom pause must signal owner to refresh readings");
+        assert!(matches!(commitment.resize, TierResize::Idle));
+        assert_eq!(
+            commitment.rehome_headroom_block,
+            Some(RehomeHeadroomBlock {
+                required_bytes: REQUIRED,
+                contract: Some(seismic::Contract::Upload),
+                uma_slab_fault: false,
+                blocked_readings,
+            })
+        );
+
+        // 2. Spin-free retry gating: same reading (`readings == blocked_readings`)
+        //    stays gated even across repeated polls (`false`), never hot-spinning.
+        assert!(
+            !commitment.check_rehome_headroom_gate(&device, &ledgers, false, true),
+            "must not retry before a newer reading arrives"
+        );
+        assert!(commitment.rehome_headroom_block.is_some());
+
+        // 3. New reading arrives (`readings > blocked_readings`), but unclaimed
+        //    room is still only 2 MiB (< 4 MiB required): stays gated (`false`).
+        upload_ledger.read(
+            upload_ledger.sampled(t0 + Duration::from_secs(1)),
+            Reading::device(TOTAL + 2 * MIB, 2 * MIB, crate::domain::fixtures::NO_LAG),
+        );
+        assert!(upload_ledger.readings() > blocked_readings);
+        assert_eq!(upload_ledger.estimate().unclaimed_transient_room(), 2 * MIB);
+        assert!(
+            !commitment.check_rehome_headroom_gate(&device, &ledgers, false, true),
+            "must stay gated while unclaimed upload room (2 MiB) < required (4 MiB)"
+        );
+        assert!(commitment.rehome_headroom_block.is_some());
+
+        // 4. New reading arrives with 4 MiB unclaimed room (>= required):
+        //    gate opens (`true`) and clears `rehome_headroom_block`.
+        upload_ledger.read(
+            upload_ledger.sampled(t0 + Duration::from_secs(2)),
+            Reading::device(TOTAL + REQUIRED, REQUIRED, crate::domain::fixtures::NO_LAG),
+        );
+        assert_eq!(upload_ledger.estimate().unclaimed_transient_room(), REQUIRED);
+        assert!(
+            commitment.check_rehome_headroom_gate(&device, &ledgers, false, true),
+            "gate must open once fresh reading provides >= required unclaimed upload room"
+        );
+        assert!(commitment.rehome_headroom_block.is_none());
+
+        // 5. Genuine non-capacity errors still break the tier cleanly.
+        let fatal = commitment.finish_rehome(0, Err("fatal artifact corruption".into()));
+        assert!(fatal.is_err());
+        assert!(matches!(commitment.resize, TierResize::Broken(_)));
+
+        upload_ledger.change(|_| {
+            committed
+                .entry()
+                .freed(&committed.entry().change(), 16 * MIB, seismic::memory::Wiring::Pageable)
+        });
+        drop((bank_cache, committed));
     }
 }

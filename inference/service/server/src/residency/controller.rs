@@ -21,7 +21,7 @@ use futures_util::stream::BoxStream;
 use futures_util::{FutureExt as _, StreamExt as _};
 use magnitude_engine::assessment::Measurements;
 use magnitude_engine::composition::{ReadinessMismatch, ReadyEngine};
-use magnitude_engine::error::{LoadError, PreviewError, RequestError};
+use magnitude_engine::error::{LoadError, PreviewError, RequestError, UnloadCause};
 use magnitude_engine::host::HostArtifacts;
 use magnitude_engine::preview::LoadPreview;
 use magnitude_engine::worker::{
@@ -62,7 +62,7 @@ use crate::memory_domains::instance_allocation;
 use crate::worker_process::WorkerLauncher;
 
 /// How long a released worker has to answer its shutdown (`Unloaded`) before it is killed.
-pub(crate) const GRACEFUL_EXIT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const GRACEFUL_EXIT: std::time::Duration = std::time::Duration::from_secs(8);
 /// The same pre-answer bound for an explicit stop, which must end active execution promptly.
 const INTERRUPTED_ANSWER: std::time::Duration = std::time::Duration::from_millis(500);
 /// How long a worker that has already answered `Unloaded` (so every durable effect is settled and
@@ -70,6 +70,12 @@ const INTERRUPTED_ANSWER: std::time::Duration = std::time::Duration::from_millis
 /// Independent of `interrupted`, because a `SIGKILL` cannot accelerate kernel `exit_group` /
 /// `amdgpu` BO release across large VRAM/GTT allocations.
 const POST_ANSWER_EXIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long `release_worker_process` waits for the OS to reap a worker after sending a kill signal
+/// (`SIGKILL`) before returning `worker_retirement_failed` (`ReleaseOperation::RetirementFailed`).
+/// Prevents an unreapable process (e.g. macOS `?E` / `P_WEXIT` stuck in driver teardown) from
+/// pinning residency in `Releasing` forever; if the OS reaps it later,
+/// `reconcile_retirement_failure` self-heals to `Vacant`.
+const POST_KILL_REAP: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long a load retries `InsufficientMemory` after a previous worker exited, giving the OS
 /// (e.g. macOS's 1s `host_statistics64` cache window and IOGPU teardown) time to surface the
 /// reclaimed memory before concluding the machine lacks room.
@@ -274,10 +280,17 @@ impl ModelInstances {
         }
     }
 
-    /// Stop the residency actor task (called only once verified idle).
-    pub fn shutdown(&self) {
-        if let Some(task) = self.actor_task.lock().expect("residency actor lock poisoned").take() {
+    /// Gracefully stop any resident or loading worker and then stop the residency actor task.
+    pub async fn shutdown(&self) {
+        let _ = self.residency.shutdown().await;
+        let task = self
+            .actor_task
+            .lock()
+            .expect("residency actor lock poisoned")
+            .take();
+        if let Some(task) = task {
             task.abort();
+            task.ended().await;
         }
     }
 
@@ -424,6 +437,11 @@ impl ModelInstances {
     /// RAM (#620).
     pub fn preview_load(&self, model_id: String) -> BoxFuture<'_, Result<ModelLoadPlan, InventoryError>> {
         Box::pin(async move {
+            if self.residency.active_model().await.ok().flatten().is_none()
+                && let Some(assessor) = &self.environment.assessor
+            {
+                assessor.release_caches();
+            }
             let target = self.serving_target(&model_id).await?;
             let drafter_choice = self
                 .environment
@@ -1472,24 +1490,47 @@ async fn release_worker_process(
     interrupt_immediately: bool,
     interruption: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), ModelOperationFailure> {
+    // If the worker process has already exited (e.g. crash, SIGKILL, SIGABRT),
+    // skip sending `Shutdown` over the dead pipe and retire immediately.
+    if let Ok(Some(_)) = worker.try_wait() {
+        return Ok(());
+    }
     // If the worker already answered `Unloaded` (e.g. a self-unload on memory pressure or device
     // loss), skip sending a redundant `Shutdown` over the already-closed session and enter the
-    // post-answer exit phase directly. Otherwise ask it to shut down first so it ends its open
-    // requests with `ModelUnloaded { Shutdown }` (`model_instance_stopped`).
+    // post-answer exit phase directly. If its IPC connection is already closed without answering
+    // `Unloaded` (`WorkerLost`), it can never receive or answer `Shutdown`, so terminate it
+    // immediately rather than waiting `INTERRUPTED_ANSWER`. Otherwise ask it to shut down first
+    // so it ends its open requests with `ModelUnloaded { Shutdown }` (`model_instance_stopped`).
     let mut answered = worker.answered_shutdown();
-    if !answered {
+    let mut killed = false;
+    let mut lost = !answered && worker.connection_closed();
+    if !answered && !lost {
         worker.shutdown();
+        // If sending `Shutdown` itself observed a broken pipe, skip the pre-answer wait.
+        answered = worker.answered_shutdown();
+        lost = !answered && worker.connection_closed();
     }
-    let mut watch_interruption = !answered && !interrupt_immediately;
+    if lost {
+        if let Err(error) = worker.terminate("worker_lost", "inference worker connection closed") {
+            return Err(ModelOperationFailure::new(
+                "worker_retirement_failed",
+                format!("the inference worker could not be killed: {error}"),
+                true,
+            ));
+        }
+        killed = true;
+    }
+    let mut watch_interruption = !answered && !killed && !interrupt_immediately;
     let mut deadline = tokio::time::Instant::now()
-        + if answered {
+        + if killed {
+            POST_KILL_REAP
+        } else if answered {
             POST_ANSWER_EXIT
         } else if interrupt_immediately {
             INTERRUPTED_ANSWER
         } else {
             GRACEFUL_EXIT
         };
-    let mut killed = false;
     loop {
         match worker.try_wait() {
             Ok(Some(_)) => return Ok(()),
@@ -1503,7 +1544,23 @@ async fn release_worker_process(
                     // force-killed without falsely killing slow kernel VRAM/GTT teardown.
                     deadline = tokio::time::Instant::now() + POST_ANSWER_EXIT;
                 }
-                if killed || tokio::time::Instant::now() < deadline {
+                if !answered && !killed && worker.connection_closed() {
+                    match worker.terminate("worker_lost", "inference worker connection closed") {
+                        Ok(()) => {
+                            killed = true;
+                            watch_interruption = false;
+                            deadline = tokio::time::Instant::now() + POST_KILL_REAP;
+                        }
+                        Err(error) => {
+                            return Err(ModelOperationFailure::new(
+                                "worker_retirement_failed",
+                                format!("the inference worker could not be killed: {error}"),
+                                true,
+                            ));
+                        }
+                    }
+                }
+                if tokio::time::Instant::now() < deadline {
                     tokio::select! {
                         biased;
                         changed = interruption.changed(), if watch_interruption => {
@@ -1520,6 +1577,24 @@ async fn release_worker_process(
                         }
                         () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
                     }
+                } else if killed {
+                    let detail = worker
+                        .process_exiting_reason()
+                        .unwrap_or_else(|| "the OS has not reaped the process".to_owned());
+                    tracing::error!(
+                        worker.pid = worker.pid(),
+                        reap_timeout_s = POST_KILL_REAP.as_secs(),
+                        %detail,
+                        "inference worker remained unreaped after kill; reporting retirement failure"
+                    );
+                    return Err(ModelOperationFailure::new(
+                        "worker_retirement_failed",
+                        format!(
+                            "the inference worker could not be reaped within {}s after kill ({detail})",
+                            POST_KILL_REAP.as_secs(),
+                        ),
+                        true,
+                    ));
                 } else {
                     let reason = if answered {
                         "inference worker did not exit after answering its shutdown"
@@ -1527,7 +1602,11 @@ async fn release_worker_process(
                         "inference worker did not answer its shutdown"
                     };
                     match worker.terminate("worker_unresponsive", reason) {
-                        Ok(()) => killed = true,
+                        Ok(()) => {
+                            killed = true;
+                            watch_interruption = false;
+                            deadline = tokio::time::Instant::now() + POST_KILL_REAP;
+                        }
                         Err(error) => {
                             return Err(ModelOperationFailure::new(
                                 "worker_retirement_failed",
@@ -1924,8 +2003,11 @@ impl EngineResidency {
     ) -> BoxFuture<'a, Result<PreparedResidency<ResidentEngine>, ModelOperationFailure>> {
         Box::pin(async move {
             let environment = &self.environment;
+            environment.configurations.release_idle();
             if let Some(assessor) = &environment.assessor {
                 assessor.release_caches();
+            } else {
+                crate::allocator::release_now();
             }
             seismic::reset_host_sample_history();
             let model_id = target.model_id;
@@ -2347,6 +2429,36 @@ impl ModelResidencyDriver for EngineResidency {
             Arc::new(resident.client),
             resident.context_window_tokens,
         );
+    }
+
+    fn check_resident(
+        &self,
+        resident: &ResidentEngine,
+        worker: &dyn ResidencyWorker,
+    ) -> super::ResidentHealth {
+        if resident.client.check().is_ok() {
+            if let Some(reason) = worker.process_exiting_reason() {
+                resident.client.close_lost(reason);
+            }
+        }
+        match resident.client.check() {
+            Ok(()) => super::ResidentHealth::Serving,
+            Err(RequestError::ModelUnloaded {
+                cause: UnloadCause::MemoryPressure,
+            }) => super::ResidentHealth::MemoryPressure,
+            Err(error) => {
+                let code = super::supervisor::request_failure_code(&error);
+                let reason = match error {
+                    RequestError::WorkerLost { .. } => worker.loss_now(&error),
+                    error => error.to_string(),
+                };
+                super::ResidentHealth::Failed(ModelOperationFailure::new(
+                    code,
+                    format!("inference worker stopped serving: {reason}"),
+                    true,
+                ))
+            }
+        }
     }
 
     fn idle_timeout(&self) -> Option<std::time::Duration> {
@@ -3364,6 +3476,7 @@ mod tests {
 
     struct HangingShutdownWorker {
         answered: std::sync::atomic::AtomicBool,
+        connection_closed: std::sync::atomic::AtomicBool,
         exited: std::sync::atomic::AtomicBool,
         shutdown_calls: AtomicU64,
         terminate_calls: AtomicU64,
@@ -3373,6 +3486,7 @@ mod tests {
         fn new(answered: bool) -> Self {
             Self {
                 answered: std::sync::atomic::AtomicBool::new(answered),
+                connection_closed: std::sync::atomic::AtomicBool::new(false),
                 exited: std::sync::atomic::AtomicBool::new(false),
                 shutdown_calls: AtomicU64::new(0),
                 terminate_calls: AtomicU64::new(0),
@@ -3408,6 +3522,10 @@ mod tests {
 
         fn answered_shutdown(&self) -> bool {
             self.answered.load(Ordering::Acquire)
+        }
+
+        fn connection_closed(&self) -> bool {
+            self.connection_closed.load(Ordering::Acquire)
         }
 
         fn loss(&self, error: &dyn std::fmt::Display) -> String {
@@ -3521,6 +3639,139 @@ mod tests {
             .expect("clean exit");
         assert_eq!(worker.shutdown_calls.load(Ordering::Acquire), 1);
         assert_eq!(worker.terminate_calls.load(Ordering::Acquire), 0);
+    }
+
+    /// Issue #696 (Bug 2C): for a lost worker whose IPC connection is already
+    /// closed (without `Unloaded`), `release_worker_process` must skip
+    /// `shutdown()` and skip the 500 ms `INTERRUPTED_ANSWER` wait, terminating
+    /// immediately; and for an already-exited worker, it must return immediately
+    /// with 0 `shutdown()` and 0 `terminate()` calls.
+    #[tokio::test(start_paused = true)]
+    async fn release_worker_process_skips_shutdown_and_wait_on_lost_or_exited_worker() {
+        // Case 1: Connection already closed (`WorkerLost`), process still alive.
+        let lost_worker = HangingShutdownWorker::new(false);
+        lost_worker.connection_closed.store(true, Ordering::Release);
+        let (_tx, mut rx) = tokio::sync::watch::channel(true);
+        let start = tokio::time::Instant::now();
+        release_worker_process(&lost_worker, true, &mut rx)
+            .await
+            .expect("lost worker terminated immediately");
+        assert_eq!(lost_worker.shutdown_calls.load(Ordering::Acquire), 0);
+        assert_eq!(lost_worker.terminate_calls.load(Ordering::Acquire), 1);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(50),
+            "lost worker must not sleep INTERRUPTED_ANSWER (500ms), elapsed {:?}",
+            start.elapsed()
+        );
+
+        // Case 2: Process already exited (e.g. SIGKILL / SIGABRT) before release starts.
+        let exited_worker = HangingShutdownWorker::new(false);
+        exited_worker.exited.store(true, Ordering::Release);
+        let (_tx2, mut rx2) = tokio::sync::watch::channel(true);
+        let start = tokio::time::Instant::now();
+        release_worker_process(&exited_worker, true, &mut rx2)
+            .await
+            .expect("already-exited worker reaped immediately");
+        assert_eq!(exited_worker.shutdown_calls.load(Ordering::Acquire), 0);
+        assert_eq!(exited_worker.terminate_calls.load(Ordering::Acquire), 0);
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+    }
+
+    /// Issue #807 (Part B): when a killed worker stays unreapable (e.g. macOS
+    /// `?E` / `P_WEXIT` stuck in kernel/driver teardown), `release_worker_process`
+    /// must bound the post-kill wait by `POST_KILL_REAP` and return
+    /// `worker_retirement_failed` instead of looping forever in `Releasing`.
+    #[tokio::test(start_paused = true)]
+    async fn release_worker_process_bounds_post_kill_reap_and_returns_retirement_failed_for_unreapable_worker() {
+        struct UnreapableWorker {
+            connection_closed: std::sync::atomic::AtomicBool,
+            exited: std::sync::atomic::AtomicBool,
+            terminate_calls: AtomicU64,
+        }
+        impl ResidencyWorker for UnreapableWorker {
+            fn pid(&self) -> Option<u32> {
+                Some(7777)
+            }
+            fn try_wait(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+                #[cfg(unix)]
+                use std::os::unix::process::ExitStatusExt;
+                #[cfg(windows)]
+                use std::os::windows::process::ExitStatusExt;
+                Ok(self
+                    .exited
+                    .load(Ordering::Acquire)
+                    .then(|| std::process::ExitStatus::from_raw(9)))
+            }
+            fn terminate(&self, _code: &str, _reason: &str) -> std::io::Result<()> {
+                self.terminate_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            fn shutdown(&self) {}
+            fn answered_shutdown(&self) -> bool {
+                false
+            }
+            fn connection_closed(&self) -> bool {
+                self.connection_closed.load(Ordering::Acquire)
+            }
+            fn process_exiting_reason(&self) -> Option<String> {
+                Some("inference worker process 7777 is exiting in kernel teardown (P_WEXIT)".to_owned())
+            }
+            fn loss(&self, error: &dyn std::fmt::Display) -> String {
+                error.to_string()
+            }
+        }
+
+        // Case 1: Already-lost unreapable worker terminates immediately and
+        // returns `worker_retirement_failed` after `POST_KILL_REAP`.
+        let lost_unreapable = UnreapableWorker {
+            connection_closed: std::sync::atomic::AtomicBool::new(true),
+            exited: std::sync::atomic::AtomicBool::new(false),
+            terminate_calls: AtomicU64::new(0),
+        };
+        let (_tx, mut rx) = tokio::sync::watch::channel(true);
+        let start = tokio::time::Instant::now();
+        let err = release_worker_process(&lost_unreapable, true, &mut rx)
+            .await
+            .expect_err("unreapable worker must fail retirement at POST_KILL_REAP");
+        assert_eq!(lost_unreapable.terminate_calls.load(Ordering::Acquire), 1);
+        assert_eq!(err.code(), "worker_retirement_failed");
+        assert!(err.retryable());
+        assert!(err.message().contains("P_WEXIT"), "{}", err.message());
+        assert!(start.elapsed() >= POST_KILL_REAP);
+        assert!(start.elapsed() < POST_KILL_REAP + std::time::Duration::from_secs(1));
+
+        // Case 2: Unresponsive unreapable worker fails after `INTERRUPTED_ANSWER + POST_KILL_REAP`.
+        let hung_unreapable = UnreapableWorker {
+            connection_closed: std::sync::atomic::AtomicBool::new(false),
+            exited: std::sync::atomic::AtomicBool::new(false),
+            terminate_calls: AtomicU64::new(0),
+        };
+        let (_tx2, mut rx2) = tokio::sync::watch::channel(true);
+        let start = tokio::time::Instant::now();
+        let err2 = release_worker_process(&hung_unreapable, true, &mut rx2)
+            .await
+            .expect_err("hung unreapable worker must fail retirement after kill + POST_KILL_REAP");
+        assert_eq!(hung_unreapable.terminate_calls.load(Ordering::Acquire), 1);
+        assert_eq!(err2.code(), "worker_retirement_failed");
+        assert!(start.elapsed() >= INTERRUPTED_ANSWER + POST_KILL_REAP);
+        assert!(start.elapsed() < INTERRUPTED_ANSWER + POST_KILL_REAP + std::time::Duration::from_secs(1));
+
+        // Case 3: Slow-to-reap worker that IS reaped within `POST_KILL_REAP` succeeds cleanly.
+        let slow_reap = Arc::new(UnreapableWorker {
+            connection_closed: std::sync::atomic::AtomicBool::new(true),
+            exited: std::sync::atomic::AtomicBool::new(false),
+            terminate_calls: AtomicU64::new(0),
+        });
+        let bg = Arc::clone(&slow_reap);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            bg.exited.store(true, Ordering::Release);
+        });
+        let (_tx3, mut rx3) = tokio::sync::watch::channel(true);
+        release_worker_process(slow_reap.as_ref(), true, &mut rx3)
+            .await
+            .expect("worker reaped within POST_KILL_REAP must succeed");
+        assert_eq!(slow_reap.terminate_calls.load(Ordering::Acquire), 1);
     }
 
     fn test_package(id: &str) -> magnitude_service_contracts::models::ModelPackage {

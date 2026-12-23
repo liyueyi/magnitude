@@ -1,7 +1,7 @@
 import { Effect, Option } from "effect"
 import { describe, expect, it, vi } from "vitest"
 import { HuggingFaceFormModelIdSchema, ModelSourceUnavailable } from "@magnitudedev/sdk"
-import { acquisitionHint, parseModelPart, pull, pullPart, pullJson, readSearch, renderInspection, renderPull, renderSearch, type PullResult } from "./hugging-face-runtime"
+import { acquisitionHint, parseModelPart, pull, pullPart, pullJson, readSearch, renderInspection, renderPull, renderSearch, type PullResult , resolveDrafterChoice } from "./hugging-face-runtime"
 import type { CliModelsClient } from "./inference-client"
 import { parseDrafterArgument, parsePullReference } from "./model-references"
 import { fitsAssessment, makeHardware, makeInspection, TEST_REPOSITORY } from "./fixtures/inference"
@@ -53,6 +53,48 @@ describe("models show with a named version that doesn't run here", () => {
   it("keeps the download hint for a named version that fits", () => {
     expect(acquisitionHint(makeInspection({ selectedVersion: Option.some("Q6_K_P") })))
       .toBe(`Download: magnitude models pull ${TEST_REPOSITORY}:Q6_K_P`)
+  })
+
+  it("reports that assessment couldn't complete instead of claiming nothing runs when versions are unassessed", () => {
+    const unassessedQ4 = { ...recommended!, recommended: false, assessment: Option.none() }
+    const unassessedQ8 = { ...tooLarge!, assessment: Option.none() }
+
+    const allUnassessed = makeInspection({
+      selectedVersion: Option.none(),
+      versions: [unassessedQ4, unassessedQ8],
+    })
+    const allHint = acquisitionHint(allUnassessed)
+    expect(allHint).toBe(
+      `Magnitude couldn't assess any version of this model on this computer. Download a version anyway with: magnitude models pull ${TEST_REPOSITORY}:<VERSION> --force`,
+    )
+    expect(allHint).not.toContain("No version of this model runs")
+    expect(renderInspection({ inspection: allUnassessed, drafters: [], models: [], memory: "Device" }))
+      .not.toContain("No version of this model runs")
+
+    const partialUnassessed = makeInspection({
+      selectedVersion: Option.none(),
+      versions: [unassessedQ4, tooLarge!],
+    })
+    expect(acquisitionHint(partialUnassessed)).toBe(
+      `Magnitude couldn't assess some versions of this model on this computer. Download a version anyway with: magnitude models pull ${TEST_REPOSITORY}:<VERSION> --force`,
+    )
+
+    const selectedUnassessed = makeInspection({
+      selectedVersion: Option.some("Q4_K_P"),
+      versions: [unassessedQ4, unassessedQ8],
+    })
+    expect(acquisitionHint(selectedUnassessed)).toBe(
+      `Magnitude couldn't assess Q4_K_P on this computer. Download it anyway with: magnitude models pull ${TEST_REPOSITORY}:Q4_K_P --force`,
+    )
+
+    const selectedTooLargeWithUnassessedPeer = makeInspection({
+      selectedVersion: Option.some("Q8_K_P"),
+      versions: [unassessedQ4, tooLarge!],
+    })
+    expect(acquisitionHint(selectedTooLargeWithUnassessedPeer).split("\n")).toEqual([
+      `Q8_K_P needs 8.6 GB more memory than this computer can provide. Download it anyway with: magnitude models pull ${TEST_REPOSITORY}:Q8_K_P --force`,
+      "Magnitude couldn't assess other versions of this model on this computer.",
+    ])
   })
 })
 
@@ -230,5 +272,34 @@ describe("Hugging Face search sort and filter", () => {
       "More results: magnitude models search --more page-2 --limit 10 --min-speed 100 -- 'qwen test'",
       "",
     ].join("\n"))
+  })
+
+  it("fails with ModelCommandError rather than URIError when --drafter has malformed percent-encoding", async () => {
+    const reference = "https://huggingface.co/owner/Model-GGUF/resolve/main/model%ZZ.gguf"
+    const client = {
+      models: {
+        listDrafterCandidates: () => Effect.succeed({
+          candidates: [
+            {
+              category: "Recommended",
+              reference: { _tag: "HuggingFace", repository: "owner/Model-GGUF", commit: "abc", path: "MTP/mtp-Model-Q8_0.gguf" },
+              verdict: { _tag: "Allowed" },
+            },
+          ],
+          entered: Option.none(),
+        }),
+      },
+    } as unknown as CliModelsClient
+
+    const exit = await Effect.runPromiseExit(resolveDrafterChoice(
+      client,
+      { _tag: "Model", modelId: "hf:owner/Model-GGUF/q4.gguf" } as never,
+      { _tag: "Lookup", reference },
+    ))
+    expect(exit._tag).toBe("Failure")
+    if (exit._tag === "Failure") {
+      expect(String(exit.cause)).toContain(`Magnitude couldn't find a drafter at ${reference}`)
+      expect(String(exit.cause)).not.toContain("URIError")
+    }
   })
 })

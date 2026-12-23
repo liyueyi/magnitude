@@ -829,10 +829,11 @@ pub struct StructuralCharge {
     component_upload_bytes: u64,
     head_upload_peak_bytes: u64,
     target_upload_peak_bytes: u64,
-    /// Bank `(slots, host_slots)` for which `prepared_weight_demand`,
+    target_staging_peak_bytes: u64,
+    /// Key of the load/bank fields for which `prepared_components`,
     /// `prepared_qualification_peak_bytes`, `prepared_deferred_bank_bytes`,
-    /// and `prepared_load_largest_allocation` were derived.
-    prepared_bank_slots: Option<(u64, u64)>,
+    /// `device_process`, and `prepared_load_largest_allocation` were derived.
+    prepared_load_key: PreparedLoadKey,
     prepared_components: crate::planning::ComponentDemands,
     prepared_qualification_peak_bytes: u64,
     prepared_deferred_bank_bytes: u64,
@@ -1071,7 +1072,7 @@ impl BankSlotModel {
             .map(|&(_, bytes)| bytes)
             .max()
             .unwrap_or(0)
-            .max(load.target_upload_peak_bytes())
+            .max(load.target_staging_peak_bytes())
             .max(load.head_upload_peak_bytes())
             .max(load.vision_upload_peak_bytes());
         let qual_peak = AttestedPrograms::qualification_peak_model(load)?;
@@ -1222,8 +1223,111 @@ impl BankSlotModel {
     }
 }
 
-fn bank_slots_key(load: &crate::ModelLoadPlan) -> Option<(u64, u64)> {
-    load.expert_bank().map(|bank| (bank.slots, bank.host_slots))
+/// Bank fields that can change `ComponentDemands`, qualification peak,
+/// deferred bank bytes, device allocations (`DeviceProcessBytes`), or
+/// `largest_single_device_allocation`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PreparedBankKey {
+    slots: u64,
+    ceiling: u64,
+    resident: bool,
+    host_slots: u64,
+    places: u64,
+    paths: crate::planning::BankPaths,
+    decode_stage_cap: Option<u64>,
+    window_slots: u64,
+    conveyor_records: u64,
+    mapped_bank: bool,
+    prefill_stage: Option<crate::planning::PrefillStageRates>,
+    sites: crate::planning::BankSites,
+}
+
+/// Complete key of the `ModelLoadPlan` fields cached into `StructuralCharge`'s
+/// prepared load terms, ensuring [`StructuralCharge::charge`] never reuses
+/// stale weight/stage/process terms when `ceiling` (e.g. `vram_stage` /
+/// `shared_decode_stage`), `slots`, `paths`, `sites`, or shortlist change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PreparedLoadKey {
+    has_draft_shortlist: bool,
+    has_head: bool,
+    has_vision: bool,
+    bank: Option<PreparedBankKey>,
+}
+
+impl PreparedLoadKey {
+    fn of(load: &crate::ModelLoadPlan) -> Self {
+        Self {
+            has_draft_shortlist: load.has_draft_shortlist(),
+            has_head: load.head().is_some(),
+            has_vision: load.vision().is_some(),
+            bank: load.expert_bank().map(|bank| PreparedBankKey {
+                slots: bank.slots,
+                ceiling: bank.ceiling,
+                resident: bank.resident,
+                host_slots: bank.host_slots,
+                places: bank.places,
+                paths: bank.paths,
+                decode_stage_cap: bank.decode_stage_cap,
+                window_slots: bank.window_slots(),
+                conveyor_records: bank.conveyor_records(),
+                mapped_bank: bank.mapped_bank,
+                prefill_stage: bank.prefill_stage,
+                sites: bank.sites.clone(),
+            }),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ThreadContextBoundsCache {
+    depth: usize,
+    /// Transient target-family layout caches keyed by `StructuralCharge` pointer identity so
+    /// distinct forms (`bank`, `resident`, `windowed` rungs) evaluated inside one finish scope
+    /// never reuse another form's incompatible layout cache.
+    caches: std::collections::BTreeMap<usize, std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+std::thread_local! {
+    static CONTEXT_BOUNDS_TARGET_CACHE: std::cell::RefCell<ThreadContextBoundsCache> =
+        const {
+            std::cell::RefCell::new(ThreadContextBoundsCache {
+                depth: 0,
+                caches: std::collections::BTreeMap::new(),
+            })
+        };
+}
+
+/// Scoped transient target-family layout cache reused across multiple
+/// [`StructuralCharge::context_bounds`] context-rung evaluations within one
+/// finish/rung-walk call, then dropped completely on exit so cached
+/// [`PreparedExecutionAssessment`] entries retain zero certified graph layouts.
+pub struct ContextBoundsCacheScope {
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl ContextBoundsCacheScope {
+    /// Enter a context-bounds cache scope on the current thread. Nested scopes
+    /// share the transient cache until the outermost scope drops.
+    pub fn enter() -> Self {
+        CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+            cell.borrow_mut().depth += 1;
+        });
+        Self {
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ContextBoundsCacheScope {
+    fn drop(&mut self) {
+        CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.depth = state.depth.saturating_sub(1);
+            if state.depth == 0 {
+                state.caches.clear();
+            }
+        });
+    }
 }
 
 /// Opaque handle to a certified target-family layout cache, reusable across
@@ -1366,19 +1470,17 @@ impl StructuralCharge {
         .map(|(structure, ())| structure)
     }
 
-    /// The structure of `draft`'s charge, a draft that differs from this
-    /// structure's only in how its target routed experts are held (banked vs
-    /// resident, scratch window size, or pass): certifies only `draft`'s
-    /// target family (reusing this structure's target-family layout cache,
-    /// and its state copy family only if its recurrent bank capacity
-    /// changed), reusing `readout`, `head`/`drafter`, and `vision` from
-    /// `self`.
-    pub fn reusing_non_target(
+    /// Single-owner derivation reusing non-target graph families and
+    /// `self.target_cache` while rebuilding every load, state, process, and
+    /// context-sensitivity field through [`Self::with_graph`] under
+    /// `self.budget` so no field can drift from [`Self::of_for_budget`].
+    fn reusing_non_target_inner(
         &self,
         definition: &ModelDefinition,
         draft: &ExecutionPlanDraft,
+        build_fit_models: bool,
     ) -> Result<Self, AssessmentError> {
-        Self::with_graph(definition, draft, true, None, |state| {
+        Self::with_graph(definition, draft, build_fit_models, self.budget.as_ref(), |state| {
             let policy = draft.policy();
             self.graph
                 .derive_reusing_non_target_with_cache(
@@ -1397,9 +1499,20 @@ impl StructuralCharge {
     }
 
     /// The structure of `draft`'s charge, a draft that differs from this
-    /// structure's only in its pass (`ModelLoadPlan::pass`): its target
-    /// family certified at that pass beside everything else as it is
-    /// (`AssessmentGraphResourceBounds::at_pass_with_cache`), which no pass moves.
+    /// structure's only in how its target routed experts are held (banked vs
+    /// resident, scratch window size, or pass): certifies only `draft`'s
+    /// target family (reusing this structure's target-family layout cache,
+    /// its state copy family when recurrent bank capacity is unchanged, and
+    /// its drafter family when `pass_chunk_div` is unchanged), reusing
+    /// `readout` and `vision` from `self`.
+    pub fn reusing_non_target(
+        &self,
+        definition: &ModelDefinition,
+        draft: &ExecutionPlanDraft,
+    ) -> Result<Self, AssessmentError> {
+        self.reusing_non_target_inner(definition, draft, true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn idle_class_demand(
         &self,
@@ -1522,68 +1635,15 @@ impl StructuralCharge {
         Ok((host_process, device_process))
     }
 
+    /// The structure of `draft`'s charge, a draft that differs from this
+    /// structure's in its pass (`ModelLoadPlan::pass`), pass form
+    /// (`direct_prefill_once`, `pass_chunk_div`, `pass_experts_shared`), or
+    /// bank ceiling: reuses non-target graph families and `self.target_cache`
+    /// while deriving every load, state, process, and context-sensitivity term
+    /// through [`Self::with_graph`] so pricing matches [`Self::of_for_budget`]
+    /// by construction.
     pub fn at_pass(&self, definition: &ModelDefinition, draft: &ExecutionPlanDraft) -> Result<Self, AssessmentError> {
-        let _scope =
-            crate::programs::graph::sizing::SizingScope::enter_with_device(draft.device().properties());
-        let policy = draft.policy();
-        let (graph, cache) = self
-            .graph
-            .at_pass_with_cache(
-                definition,
-                draft.load(),
-                draft.programs(),
-                &state_plan(definition, draft)?,
-                policy.method(),
-                policy.limits(),
-                draft.device().backend(),
-                self.target_cache.as_ref(),
-            )
-            .map_err(AssessmentError::Graph)?;
-        let (head_binding_constants, vision_binding_constants) =
-            crate::planning::ComponentDemands::optional_constants_from_allocations(
-                &graph.binding_constant_allocations,
-            )
-            .map_err(AssessmentError::Memory)?;
-        let prepared_components = crate::planning::ComponentDemands {
-            head_binding_constants,
-            vision_binding_constants,
-            ..self.prepared_components
-        };
-        let (host_process, device_process) = Self::derive_process_bytes(
-            definition,
-            draft,
-            &graph,
-            prepared_components,
-            self.prepared_deferred_bank_bytes,
-            self.prepared_state_bytes.1,
-            self.budget.as_ref(),
-        )?;
-        Ok(Self {
-            graph,
-            host_process,
-            device_process,
-            budget: self.budget,
-            prepared_context: self.prepared_context,
-            prepared_state_bytes: self.prepared_state_bytes,
-            prepared_state_largest_allocation: self.prepared_state_largest_allocation,
-            state_sizer: std::sync::Arc::clone(&self.state_sizer),
-            host_table_bytes: self.host_table_bytes,
-            component_upload_bytes: self.component_upload_bytes,
-            head_upload_peak_bytes: self.head_upload_peak_bytes,
-            target_upload_peak_bytes: self.target_upload_peak_bytes,
-            prepared_bank_slots: self.prepared_bank_slots,
-            prepared_components,
-            prepared_qualification_peak_bytes: self.prepared_qualification_peak_bytes,
-            prepared_deferred_bank_bytes: self.prepared_deferred_bank_bytes,
-            prepared_load_largest_allocation: self.prepared_load_largest_allocation,
-            bank_slot_model: self.bank_slot_model.clone(),
-            base_weight_placement: self.base_weight_placement,
-            target_cache: Some(cache),
-            context_sensitive_graphs: self.context_sensitive_graphs,
-            context_bounds_cache: std::sync::Arc::new(std::sync::Mutex::new(
-                std::collections::BTreeMap::new(),
-            )),
-        })
+        self.reusing_non_target_inner(definition, draft, false)
     }
 
     /// The structure of `draft`'s charge with the graph bounds `graph`
@@ -1669,9 +1729,11 @@ impl StructuralCharge {
             None
         };
         let held_pass = graph.target.group_demand.most();
+        // `group_largest_allocation` depends only on `largest_rows` / `places`
+        // / model geometry except when selected attention (`PickedBuffers`) is
+        // present, which `has_selected_attention` already covers.
         let context_sensitive_graphs = *graph.target.prefill_arena.at(held_pass)
             > graph.covered_workspace_bytes()
-            || *graph.target.group_largest_allocation.at(held_pass) > 0
             || has_selected_attention(definition)
             || !matches!(draft.policy().codec(), magnitude_state::KvCodec::Dense);
         Ok((
@@ -1688,7 +1750,8 @@ impl StructuralCharge {
                 component_upload_bytes: header.component_upload_bytes,
                 head_upload_peak_bytes: header.head_upload_peak_bytes,
                 target_upload_peak_bytes: header.target_upload_peak_bytes,
-                prepared_bank_slots: bank_slots_key(load),
+                target_staging_peak_bytes: header.target_staging_peak_bytes,
+                prepared_load_key: PreparedLoadKey::of(load),
                 prepared_components,
                 prepared_qualification_peak_bytes: header.qualification_peak_bytes,
                 prepared_deferred_bank_bytes,
@@ -1739,6 +1802,7 @@ impl StructuralCharge {
         {
             return Ok(ContextBounds::Cached(cached));
         }
+        let _planning = seismic::PlanningSession::begin();
         let _scope = crate::programs::graph::sizing::SizingScope::enter_with_device(
             draft.device().properties(),
         );
@@ -1749,7 +1813,11 @@ impl StructuralCharge {
             .largest_single_allocation()
             .map_err(AssessmentError::Memory)?;
         let policy = draft.policy();
-        let (graph, _) = self
+        let self_key = std::ptr::from_ref(self) as usize;
+        let transient_cache = self.target_cache.clone().or_else(|| {
+            CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| cell.borrow().caches.get(&self_key).cloned())
+        });
+        let (graph, certified_cache) = self
             .graph
             .derive_reusing_non_target_with_cache(
                 &ctx_definition,
@@ -1759,9 +1827,17 @@ impl StructuralCharge {
                 policy.method(),
                 policy.limits(),
                 draft.device().backend(),
-                self.target_cache.as_ref(),
+                transient_cache.as_ref(),
             )
             .map_err(AssessmentError::Graph)?;
+        if self.target_cache.is_none() {
+            CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+                let mut state = cell.borrow_mut();
+                if state.depth > 0 {
+                    state.caches.insert(self_key, certified_cache);
+                }
+            });
+        }
         let data = std::sync::Arc::new(ContextBoundsData {
             graph,
             state_largest_allocation,
@@ -1835,6 +1911,7 @@ impl StructuralCharge {
         let header = AssessmentHeaderBounds {
             qualification_peak_bytes,
             target_upload_peak_bytes: self.target_upload_peak_bytes,
+            target_staging_peak_bytes: self.target_staging_peak_bytes,
             head_upload_peak_bytes: self.head_upload_peak_bytes,
             component_upload_bytes: self.component_upload_bytes,
         };
@@ -1914,7 +1991,7 @@ impl StructuralCharge {
             deferred_bank_bytes,
             device_process,
             load_largest_allocation,
-        ) = if bank_slots_key(load) == self.prepared_bank_slots
+        ) = if PreparedLoadKey::of(load) == self.prepared_load_key
             && state_bytes.1 == self.prepared_state_bytes.1
             && std::ptr::eq(graph, &self.graph)
         {
@@ -2704,6 +2781,11 @@ pub fn assess_execution_fit_with_priced_bank(
             return fits_with_bank(&bank.form.structure, bank.form.draft.load(), Some(sized), &charge, fit, true);
         }
     }
+    let resident_budget = if forms.bank().is_some() {
+        budget.for_streamable_resident()
+    } else {
+        budget
+    };
     let resident = match forms.resident() {
         Some(resident) => {
             let resident_bounds = resident.structure.context_bounds(
@@ -2718,7 +2800,7 @@ pub fn assess_execution_fit_with_priced_bank(
                 &resident.draft,
                 pricing,
             )?;
-            let base_fit = whole_budget.fit(topology, device, &charge)?;
+            let base_fit = resident_budget.fit(topology, device, &charge)?;
             if !holds(&base_fit) {
                 Some(base_fit)
             } else {
@@ -2743,7 +2825,7 @@ pub fn assess_execution_fit_with_priced_bank(
                     );
                 }
                 let floor_charge = charge.clone().with_idle_class_demand(floor_idle);
-                let fit = whole_budget.fit_resident(topology, device, &floor_charge)?;
+                let fit = resident_budget.fit_resident(topology, device, &floor_charge)?;
                 if holds(&fit) {
                     return fits_with_bank(
                         &resident.structure,
@@ -4155,6 +4237,7 @@ pub(crate) mod tests {
                 width: INDEX_WIDTH,
                 query: IndexerQuery {
                     input: IndexerInput::QueryRank,
+                    pre_norm: None,
                     projection: w("blk.0.indexer.attn_q_b.weight", &[INDEX_HEADS * INDEX_WIDTH, QUERY_RANK]),
                     norm: HeadNorm::None,
                     rounding: RowRounding::None,
@@ -4245,6 +4328,7 @@ pub(crate) mod tests {
                         width: INDEX_WIDTH,
                         query: IndexerQuery {
                             input: IndexerInput::QueryRank,
+                            pre_norm: None,
                             projection: w("blk.1.indexer.attn_q_b.weight", &[INDEX_HEADS * INDEX_WIDTH, QUERY_RANK]),
                             norm: HeadNorm::None,
                             rounding: RowRounding::None,
@@ -4703,6 +4787,138 @@ pub(crate) mod tests {
             "DoesNotFit deficit ({}) must reflect U-curve minimum (~{}), strictly below both endpoint deficits (>= {worst_endpoint_deficit})",
             shortfall.deficit_bytes.get(),
             min_floor.saturating_sub(vram_short),
+        );
+    }
+
+    #[test]
+    fn context_bounds_cache_scope_clears_transient_cache_on_drop() {
+        {
+            let _outer = ContextBoundsCacheScope::enter();
+            {
+                let _inner = ContextBoundsCacheScope::enter();
+                CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+                    let mut state = cell.borrow_mut();
+                    assert_eq!(state.depth, 2);
+                    state.caches.insert(1, std::sync::Arc::new(42usize));
+                    state.caches.insert(2, std::sync::Arc::new(99usize));
+                });
+            }
+            // Inner drop keeps per-charge caches isolated and alive while outer scope is active.
+            CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+                let state = cell.borrow();
+                assert_eq!(state.depth, 1);
+                assert_eq!(state.caches.len(), 2);
+                assert!(state.caches.contains_key(&1));
+                assert!(state.caches.contains_key(&2));
+            });
+        }
+        // Outermost drop releases all transient caches immediately.
+        CONTEXT_BOUNDS_TARGET_CACHE.with(|cell| {
+            let state = cell.borrow();
+            assert_eq!(state.depth, 0);
+            assert!(state.caches.is_empty());
+        });
+    }
+
+    /// Issue #808 regression test: `ContextBoundsCacheScope` reuses
+    /// `FamilyLayouts` across `context_limit` probes during `served_tier`
+    /// bisection. On windowed + pooled-indexer models (DeepSeek-V4.1-Flash),
+    /// probing `32K` (`tile_tag = 0`) and then `262K` (`tile_tag >= 2`) inside
+    /// one `ContextBoundsCacheScope` must not hit stale `32K` layouts or fail
+    /// with `has no certified layout`.
+    #[test]
+    fn issue_808_context_bounds_cache_scope_windowed_pooled_indexer_across_tile_boundary() {
+        use crate::operators::attention::tests::selected::{CompressedForm, compressed};
+        use crate::platform::GraphPricing;
+        use crate::ResourceLimits;
+
+        let reports = seismic::fixtures::strix_halo_windows();
+        let topology = seismic::fixtures::topology(&reports);
+        let info = topology
+            .executors()
+            .iter()
+            .find(|executor| executor.backend() == seismic::BackendName::Vulkan)
+            .unwrap()
+            .clone();
+        let status = Status {
+            sample: seismic::Sample {
+                taken: std::time::SystemTime::now(),
+                host: crate::memory::ledger::tests::host_sample(u64::MAX, 120 << 30),
+                volumes: Vec::new(),
+                executors: topology.executors().iter().map(|executor| executor.id()).collect(),
+                grants: Vec::new(),
+                memory_limits: seismic::MemoryLimits::default(),
+            },
+            runtime: Default::default(),
+        };
+        let release = ReleaseRate::of_machine(None);
+        let device = crate::platform::selected(
+            &topology,
+            &status,
+            &release,
+            info,
+            GraphPricing::Measured(seismic::GraphCost::None),
+        );
+
+        let (mut definition, manifest) = compressed(CompressedForm::FullAndReuse);
+        definition.decoder.context_limit = 524_288;
+        let limits = ResourceLimits {
+            max_launch_rows: 512,
+            max_prefill_rows: 512,
+            ..LIMITS
+        };
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits,
+        )
+        .unwrap();
+        let structure = StructuralCharge::of(&definition, &draft).unwrap();
+        assert!(
+            structure.context_sensitive_graphs,
+            "windowed + pooled-indexer model must be context-sensitive"
+        );
+
+        let cold_262k = {
+            let cold_structure = StructuralCharge::of(&definition, &draft).unwrap();
+            let bounds = cold_structure
+                .context_bounds(&definition, &draft, 262_144)
+                .unwrap();
+            (
+                bounds.graph().target.charge.workspace_bytes,
+                bounds.graph().target.prefill_arena.clone(),
+            )
+        };
+
+        let _scope = ContextBoundsCacheScope::enter();
+        // First probe 32K (tile_tag = 0), populating the transient cache scope.
+        let bounds_32k = structure
+            .context_bounds(&definition, &draft, 32_768)
+            .expect("32K probe must succeed");
+        // Next probe 262K (tile_tag = 2), reusing the 32K transient cache.
+        let bounds_262k = structure
+            .context_bounds(&definition, &draft, 262_144)
+            .expect("262K probe reusing 32K ContextBoundsCacheScope must not fail with missing layout");
+
+        assert_eq!(bounds_262k.graph().target.charge.workspace_bytes, cold_262k.0);
+        assert_eq!(bounds_262k.graph().target.prefill_arena, cold_262k.1);
+        assert!(
+            *bounds_262k
+                .graph()
+                .target
+                .prefill_arena
+                .at(crate::planning::PassLaunches::FLOOR)
+                > *bounds_32k
+                    .graph()
+                    .target
+                    .prefill_arena
+                    .at(crate::planning::PassLaunches::FLOOR),
+            "262K prefill arena must reflect larger pooled-indexer workspace than 32K"
         );
     }
 }

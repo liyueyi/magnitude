@@ -299,6 +299,84 @@ fn two_task_prompts(source: &str, arguments: serde_json::Value) -> (String, Stri
     (prompt(first_task), prompt(second_task))
 }
 
+/// A tool call in the history renders with the arguments the model gave it:
+/// a float keeps its digits.
+#[test]
+fn historical_tool_call_arguments_keep_their_float_digits() {
+    let template = Template::new(QWEN, &Default::default()).unwrap();
+    let mut request = request();
+    request.messages = vec![
+        json!({"role":"user","content":"Weather at Seoul City Hall?"}),
+        json!({"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function",
+            "function":{"name":"search","arguments":{"latitude":37.566535,"longitude":126.9779692}}}]}),
+        json!({"role":"tool","tool_call_id":"call_0","content":"12C"}),
+    ];
+    let prompt = template.prepare(&request).unwrap().description().prompt.clone();
+    assert!(
+        prompt.contains(
+            r#"{"name": "search", "arguments": {"latitude": 37.566535, "longitude": 126.9779692}}"#
+        ),
+        "{prompt}"
+    );
+}
+
+/// Gemma 4 declares a tool whose array parameter lists several item types:
+/// its template uppercases each of them with `map('upper')`.
+#[test]
+fn gemma4_declares_a_tool_whose_array_items_list_several_types() {
+    let template = Template::new(GEMMA4, &Default::default()).unwrap();
+    let mut request = request();
+    request.tools = vec![json!({"type":"function","function":{
+        "name":"tag_notes","description":"Tag notes","parameters":{
+            "type":"object","properties":{"labels":{
+                "type":"array","description":"Labels to set","items":{"type":["string","null"]}
+            }},
+            "required":["labels"]
+        }
+    }})];
+    let prompt = template.prepare(&request).unwrap().description().prompt.clone();
+    assert!(
+        prompt.contains(
+            r#"labels:{description:<|"|>Labels to set<|"|>,items:{type:[<|"|>STRING<|"|>,<|"|>NULL<|"|>]},type:<|"|>ARRAY<|"|>}"#
+        ),
+        "{prompt}"
+    );
+}
+
+/// A template that trims message text removes the whitespace Jinja2's `trim`
+/// removes: the ideographic space a Japanese paragraph opens with and a
+/// trailing no-break space do not reach the prompt.
+#[test]
+fn trimmed_message_text_loses_unicode_whitespace_at_its_edges() {
+    let mut request = request();
+    request.tools = Vec::new();
+    request.messages = vec![
+        json!({"role":"system","content":"You are a helpful assistant.\u{a0}"}),
+        json!({"role":"user","content":"\u{3000}吾輩は猫である。名前はまだ無い。"}),
+    ];
+    for (source, system, user) in [
+        (
+            QWEN35,
+            "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n",
+            "<|im_start|>user\n吾輩は猫である。名前はまだ無い。<|im_end|>\n",
+        ),
+        (
+            GEMMA4,
+            "You are a helpful assistant.<turn|>\n",
+            "<|turn>user\n吾輩は猫である。名前はまだ無い。<turn|>\n",
+        ),
+        (
+            LLAMA32,
+            "You are a helpful assistant.<|eot_id|>",
+            "<|start_header_id|>user<|end_header_id|>\n\n吾輩は猫である。名前はまだ無い。<|eot_id|>",
+        ),
+    ] {
+        let template = Template::new(source, &Default::default()).unwrap();
+        let prompt = template.prepare(&request).unwrap().description().prompt.clone();
+        assert!(prompt.contains(system) && prompt.contains(user), "{prompt}");
+    }
+}
+
 #[test]
 fn templates_reading_preserve_thinking_keep_prompts_append_only_across_user_messages() {
     let (first, second) = two_task_prompts(QWEN36, json!({}));

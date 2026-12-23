@@ -1372,6 +1372,12 @@ pub mod device {
         pub fn release_formation_cache(&self) {
             self.programs.release_formation_cache();
         }
+        /// Clear accumulated toolchain compile-time observations so optional
+        /// tuning search is not biased by parallel-contended mandatory census
+        /// shader compiles.
+        pub fn reset_compile_pricing(&self) {
+            self.programs.reset_compile_pricing();
+        }
         /// Whether this device forms Metal tensor operations: what its
         /// executor reports ([`seismic_topology::Executor::forms_tensor_operations`]),
         /// false on every other backend.
@@ -3592,6 +3598,10 @@ pub mod tensor {
             if let Some(base) = self.host_address() {
                 let dst = unsafe { std::slice::from_raw_parts_mut(base.as_ptr(), expected_bytes) };
                 fill(dst);
+                // Drain per-core x86 write-combining buffers (`Contract::Upload`
+                // or mapped unified/ReBAR storage) before another thread submits
+                // device work reading this range.
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                 return Ok(());
             }
             let mut staging = vec![0u8; expected_bytes];

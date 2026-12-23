@@ -417,6 +417,13 @@ impl HeadTransaction {
         &self.operation
     }
 
+    pub(crate) fn entered_rows(&self) -> usize {
+        match &self.operation {
+            Operation::Head { tokens, .. } => tokens.len(),
+            _ => unreachable!("HeadTransaction always wraps Operation::Head"),
+        }
+    }
+
     /// Its outcome, of exactly this transaction.
     pub(crate) fn reconcile(self, operation: &Operation, outcome: Outcome) -> Result<Drafted, String> {
         let (
@@ -993,6 +1000,34 @@ impl MethodState for DrafterState {
         self.is_drafter_yielded()
     }
 
+    fn suspend_for_yield(&mut self) {
+        let dropped_tx = match std::mem::replace(&mut self.round, RoundStage::Idle) {
+            RoundStage::Entering { transaction, .. } => transaction.entered_rows(),
+            RoundStage::Drafting(_)
+            | RoundStage::ResumeDraft(_)
+            | RoundStage::Proposed { .. }
+            | RoundStage::Idle
+            | RoundStage::Declined => 0,
+        };
+        match &mut self.history {
+            HistoryState::TargetReading { anchor, .. } => {
+                *anchor = None;
+            }
+            HistoryState::OwnHistory { tail, skipped, .. } => {
+                let dropped_tail = tail.pending_len() + usize::from(tail.has_open());
+                *tail = OwnHistoryTail::Empty;
+                *skipped = skipped
+                    .checked_add(dropped_tx)
+                    .and_then(|s| s.checked_add(dropped_tail))
+                    .expect("drafter skipped rows overflow");
+            }
+        }
+        self.priming_draft_from = None;
+        if let WidthPolicy::Adaptive(control) = &mut self.width {
+            control.abort_round();
+        }
+    }
+
     fn draft_summary(&self) -> Option<(&'static str, crate::DraftSummary)> {
         match &self.width {
             WidthPolicy::Adaptive(control) => Some((self.drafter.name(), control.summary())),
@@ -1310,15 +1345,11 @@ impl MethodState for DrafterState {
                 }
             }
         };
-        if self.defer_prefill_priming {
-            self.priming_draft_from = Some(draft_from);
-        }
         let effects = self.flush(request, keep, HeadPhase::Priming { draft_from }, None)?;
-        if let HistoryState::OwnHistory { tail, .. } = &self.history {
-            if tail.pending_len() > keep {
-                self.priming_draft_from = Some(draft_from);
-            }
-        }
+        self.priming_draft_from = match &self.history {
+            HistoryState::OwnHistory { tail, .. } if tail.pending_len() > keep => Some(draft_from),
+            _ => None,
+        };
         Ok(effects)
     }
 
@@ -1331,12 +1362,15 @@ impl MethodState for DrafterState {
             return Propose::Tokens { acceptable, front };
         }
         let entry_bound = self.entry_bound();
+        let yielded = self.is_drafter_yielded();
         let generated = match &mut self.round {
             RoundStage::Proposed { .. } => unreachable!("handled above"),
             RoundStage::Declined | RoundStage::Entering { .. } | RoundStage::Drafting(_) => {
                 return Propose::empty();
             }
-            RoundStage::ResumeDraft(generated) if generated.get() <= selects.len() => *generated,
+            RoundStage::ResumeDraft(generated) if !yielded && generated.get() <= selects.len() => {
+                *generated
+            }
             stage @ (RoundStage::Idle | RoundStage::ResumeDraft(_)) => {
                 if selects.is_empty() {
                     return Propose::empty();
@@ -1610,6 +1644,7 @@ impl MethodState for DrafterState {
             }
         }
         let entry_bound = self.entry_bound();
+        let yielded = self.is_drafter_yielded();
         let needs_maintenance = match &mut self.history {
             HistoryState::TargetReading { position, anchor } => {
                 if anchor
@@ -1620,7 +1655,7 @@ impl MethodState for DrafterState {
                         "{name} pending anchor differs from the verified anchor"
                     ));
                 }
-                let Some(features) = verification.features else {
+                let Some(features) = verification.features.filter(|_| !yielded) else {
                     *anchor = None;
                     *position = position
                         .checked_add(accepted)
@@ -1672,6 +1707,20 @@ impl MethodState for DrafterState {
                         ));
                     }
                     _ => {}
+                }
+                if yielded {
+                    if matches!(tail, OwnHistoryTail::Entered(token) if *token != verification.inputs[0]) {
+                        return Err(format!(
+                            "{name} entered successor differs from the verified anchor"
+                        ));
+                    }
+                    let dropped = tail.pending_len() + usize::from(tail.has_open());
+                    *tail = OwnHistoryTail::Empty;
+                    *skipped = skipped
+                        .checked_add(dropped)
+                        .and_then(|s| s.checked_add(accepted))
+                        .ok_or_else(|| format!("{name} drafter position exhausted"))?;
+                    return Ok(MethodEffects::default());
                 }
                 // After a replay the last replayed row's feature selected the anchor.
                 let pending = match std::mem::replace(tail, OwnHistoryTail::Empty) {
@@ -1741,7 +1790,16 @@ impl MethodState for DrafterState {
             }
         };
         if needs_maintenance {
-            return self.flush(request, 1, HeadPhase::Generation, None);
+            let phase = self
+                .priming_draft_from
+                .map_or(HeadPhase::Generation, |draft_from| HeadPhase::Priming { draft_from });
+            let effects = self.flush(request, 1, phase, None)?;
+            if let HistoryState::OwnHistory { tail, .. } = &self.history {
+                if tail.pending_len() <= 1 {
+                    self.priming_draft_from = None;
+                }
+            }
+            return Ok(effects);
         }
         Ok(MethodEffects::default())
     }
@@ -1757,7 +1815,8 @@ impl MethodState for DrafterState {
     }
 
     fn publishes_behind(&self) -> bool {
-        self.drafter.fuses_taps()
+        !self.is_drafter_yielded()
+            && self.drafter.fuses_taps()
             && matches!(
                 &self.width,
                 WidthPolicy::Adaptive(control) if control.publishes_behind()
@@ -1936,6 +1995,7 @@ impl MethodState for DrafterState {
         self.history.reset();
         self.suffix.clear();
         self.round = RoundStage::Idle;
+        self.priming_draft_from = None;
     }
 
     fn reclaimable(&self) -> u64 {

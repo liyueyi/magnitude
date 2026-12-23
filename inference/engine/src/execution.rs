@@ -3125,43 +3125,6 @@ fn reserve_drafter(
     )?))
 }
 
-/// Open `ResidencyStore` for `import_target` in its own stack frame so the
-/// two-phase streamed-bank branch does not inflate `import_target`'s stack.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn open_target_residency(
-    device: &Rc<seismic::Device>,
-    programs: &Rc<magnitude_executor::AttestedPrograms>,
-    initial_plan: ExecutionPlan,
-    resource_identity: magnitude_executor::ResourceDomainId,
-    ledgers: &DeviceLedgers,
-    weights: &mut Held,
-    pools: LoadPools,
-    split_bank_now: bool,
-) -> Result<ResidencyStore, LoadError> {
-    if split_bank_now {
-        ResidencyStore::for_target(
-            device.clone(),
-            programs.clone(),
-            initial_plan,
-            resource_identity,
-            ledgers,
-            weights,
-            pools,
-        )
-    } else {
-        ResidencyStore::for_target_without_bank(
-            device.clone(),
-            programs.clone(),
-            initial_plan,
-            resource_identity,
-            ledgers,
-            pools,
-        )
-    }
-    .map_err(|error| internal(error.to_string()))
-}
-
 /// The sealed load's resources allocated and every allocation after the
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
@@ -3385,12 +3348,6 @@ fn import_target(
                 ..
             }
         );
-    // Phase B1a: reserve only the target upload window before claiming target
-    // weights. The drafter (Phase B1b) is reserved only after
-    // `residency.release_upload()`, matching `AssessmentMemoryCharge::phase_peaks`
-    // so `head_weights` never coexists with `target_upload_peak_bytes`.
-    let target_upload = execution_plan.load().target_upload_demand().map_err(internal)?;
-    let upload_window = startup.claim_as("target import", CommittedKind::Upload, target_upload)?;
     // Reserve only the startup recorded-graph headroom NOT already charged to
     // the device's retained graph pool during `allocate_target_resources`
     // (`NativeGraphPool::new` -> `record_decode()` on CUDA), so already-
@@ -3420,27 +3377,83 @@ fn import_target(
     if let Some(root) = &manifest.kernel_cache {
         adopt_volumes(root, &device, package.target(), execution_plan.load().expert_bank()).map_err(internal)?;
     }
+    // Phase B1a: import any oversized front weights (`ImportPlan::front`, e.g.
+    // `output.weight` / `token_embd.weight`) one-by-one before claiming the
+    // rest of the target weights, dropping each front upload window immediately
+    // after its tensor lands so it never coexists with the full target weight
+    // footprint. Then reserve the tighter tail upload window and claim the
+    // remaining target weights.
+    let initial_plan_for_front = match execution_plan
+        .load()
+        .expert_bank()
+        .filter(|bank| !bank.resident)
+        .map(|bank| bank.floor())
+    {
+        Some(floor) => execution_plan
+            .clone()
+            .with_load_slots(floor, 0)
+            .map_err(|error| internal(error.to_string()))?,
+        None => execution_plan.clone(),
+    };
+    let mut residency = ResidencyStore::for_target_without_bank(
+        device.clone(),
+        programs.clone(),
+        initial_plan_for_front.clone(),
+        resource_identity.clone(),
+        &startup.ledgers,
+        pools.clone(),
+    )
+    .map_err(|error| internal(error.to_string()))?;
+    let mut front_claimed = ClaimDemand::default();
+    let front_weights: Vec<_> = initial_plan_for_front
+        .load()
+        .target_front_weights()
+        .map_err(internal)?
+        .into_iter()
+        .cloned()
+        .collect();
+    if !front_weights.is_empty() {
+        for weight in front_weights {
+            let weight_demand = initial_plan_for_front
+                .load()
+                .weight_storage_demand(&weight)
+                .map_err(internal)?;
+            let mut front_weight = startup.claim("target import", weight_demand)?;
+            let front_upload_demand = ClaimDemand {
+                device: weight.source_bytes,
+                staged: weight.source_bytes,
+                ..ClaimDemand::default()
+            };
+            let front_upload =
+                startup.claim_as("target import", CommittedKind::Upload, front_upload_demand)?;
+            front_weight.allocate(&device, |charges| {
+                residency
+                    .preload_target_weight(charges, front_upload, &manifest.definition, package, &weight)
+                    .map_err(|error| import_refused(&error, &device, &startup.ledgers))
+            })?;
+            startup.recorded.record(front_weight);
+            front_claimed = front_claimed
+                .checked_plus(weight_demand)
+                .ok_or_else(|| internal("front weight claim demand overflows"))?;
+        }
+    }
+    let target_upload = execution_plan.load().target_upload_demand().map_err(internal)?;
+    let upload_window = startup.claim_as("target import", CommittedKind::Upload, target_upload)?;
     // For a streamed expert bank (`!bank.whole()`), claim only the bank's floor
     // beside `upload_window`, import non-banked target weights, release
     // `upload_window`, and THEN size and open the bank's slots past floor so
     // transient `target_upload_peak_bytes` never steals bank slots.
-    let ImportClaim { mut execution_plan, mut planned, initial_plan, floor_demand, defer_bank_floor, mut weights } =
-        startup.claim_import(execution_plan, planned)?;
+    let ImportClaim { mut execution_plan, mut planned, floor_demand, defer_bank_floor, mut weights } =
+        startup.claim_import(execution_plan, planned, front_claimed)?;
     startup.recorded.record(state_tables);
     // A linked host tier backs to its load-time slots from the bank's open
     // (`ExpertBank::back_host`): its claim is split from the target import's
-    // as the store is made, allocated as each slot backs, never before it
-    // exists.
-    let mut residency = open_target_residency(
-        &device,
-        &programs,
-        initial_plan,
-        resource_identity.clone(),
-        &startup.ledgers,
-        &mut weights,
-        pools.clone(),
-        !defer_bank_floor,
-    )?;
+    // before opening the bank.
+    if !defer_bank_floor && initial_plan_for_front.load().expert_bank().is_some() {
+        residency
+            .split_bank_records(&mut weights)
+            .map_err(|error| internal(error.to_string()))?;
+    }
     residency.with_upload(upload_window);
     // The rows steps name of a streamed table are kept beside the kernels,
     // for the next load of the model.
@@ -4761,7 +4774,6 @@ enum Imported {
 struct ImportClaim {
     execution_plan: ExecutionPlan,
     planned: ExecutionPlanDraft,
-    initial_plan: ExecutionPlan,
     floor_demand: Option<ClaimDemand>,
     defer_bank_floor: bool,
     weights: Held,
@@ -4840,7 +4852,12 @@ impl Startup {
     /// import, fitted to what the device admits. Its own frame, beside the
     /// load's.
     #[inline(never)]
-    fn claim_import(&mut self, execution_plan: ExecutionPlan, planned: ExecutionPlanDraft) -> Result<ImportClaim, LoadError> {
+    fn claim_import(
+        &mut self,
+        execution_plan: ExecutionPlan,
+        planned: ExecutionPlanDraft,
+        already_claimed: ClaimDemand,
+    ) -> Result<ImportClaim, LoadError> {
         let streamed_bank_floor = execution_plan
             .load()
             .expert_bank()
@@ -4860,23 +4877,23 @@ impl Startup {
             } else {
                 initial_plan.load().target_weight_demand().map_err(internal)?
             };
-            let weights = self.claim("target import", floor_demand)?;
+            let remaining = floor_demand
+                .checked_minus(already_claimed)
+                .ok_or_else(|| internal("front weight claim exceeds target floor demand"))?;
+            let weights = self.claim("target import", remaining)?;
             Ok(ImportClaim {
                 execution_plan,
                 planned,
-                initial_plan,
                 floor_demand: Some(floor_demand),
                 defer_bank_floor: tiered,
                 weights,
             })
         } else {
-            let imported = self.claim_target_import(execution_plan.load())?;
+            let imported = self.claim_target_import(execution_plan.load(), already_claimed)?;
             let (execution_plan, planned, weights) = imported.fit(execution_plan, planned)?;
-            let initial_plan = execution_plan.clone();
             Ok(ImportClaim {
                 execution_plan,
                 planned,
-                initial_plan,
                 floor_demand: None,
                 defer_bank_floor: false,
                 weights,
@@ -4901,11 +4918,15 @@ impl Startup {
     /// claims before the import were priced at that first reading; the
     /// import's slots and its claim both read the new one, so what it
     /// prices is what it claims.
-    fn claim_target_import(&mut self, load: &ModelLoadPlan) -> Result<Imported, LoadError> {
+    fn claim_target_import(
+        &mut self,
+        load: &ModelLoadPlan,
+        already_claimed: ClaimDemand,
+    ) -> Result<Imported, LoadError> {
         const PURPOSE: &str = "target import";
         let bank = load.expert_bank();
         let demand = |slots: u64, host_slots: u64| -> Result<ClaimDemand, LoadError> {
-            match bank {
+            let full = match bank {
                 Some(_) => load
                     .clone()
                     .with_load_slots(slots, host_slots)
@@ -4913,7 +4934,9 @@ impl Startup {
                     .target_weight_demand(),
                 None => load.target_weight_demand(),
             }
-            .map_err(internal)
+            .map_err(internal)?;
+            full.checked_minus(already_claimed)
+                .ok_or_else(|| internal("front weight claim exceeds target weight demand"))
         };
         let (floor, planned, most, planned_host, most_host) = match bank {
             None => (0, 0, 0, 0, 0),
@@ -5135,10 +5158,30 @@ fn domain_refused(error: magnitude_executor::DomainError, ledgers: &DeviceLedger
 /// is that store's [`Short`], reported as cumulative load demand against
 /// the store's physically available memory; anything else is internal.
 fn import_refused(error: &magnitude_executor::ResidencyError, device: &seismic::Device, ledgers: &DeviceLedgers) -> LoadError {
-    use magnitude_executor::{ResidencyError, WeightImportError};
-    match error {
+    use magnitude_executor::{AllocationError, ResidencyError, ResourceKind, SubmitError, WeightImportError};
+    let refused = match error {
         ResidencyError::Import(WeightImportError::Refused { contract, required, available, reason }) => {
-            let (contract, required, available) = (*contract, *required, *available);
+            Some((*contract, *required, *available, reason.as_str()))
+        }
+        ResidencyError::Import(WeightImportError::Allocation(
+            AllocationError::Tensor(seismic::TensorError::Execution(execution))
+            | AllocationError::Workflow(seismic::WorkflowError::TensorView(
+                seismic::TensorError::Execution(execution),
+            )),
+        )) => execution
+            .capacity_refusal()
+            .map(|(required, available)| (seismic::Contract::DeviceOnly, required, available, "")),
+        ResidencyError::Import(WeightImportError::Submit(SubmitError::Capacity(capacity))) => {
+            let contract = match capacity.resource {
+                ResourceKind::HostStaging => seismic::Contract::Upload,
+                _ => seismic::Contract::DeviceOnly,
+            };
+            Some((contract, capacity.required, capacity.available, ""))
+        }
+        _ => None,
+    };
+    match refused {
+        Some((contract, required, available, reason)) => {
             // The ledger's own figures at the refusal: what Seismic's bound
             // lacked of the allocation, against what the ledger holds.
             let ledger = ledgers.of_contract(device, contract);
@@ -5176,7 +5219,7 @@ fn import_refused(error: &magnitude_executor::ResidencyError, device: &seismic::
                 },
             }
         }
-        error => internal(error.to_string()),
+        None => internal(error.to_string()),
     }
 }
 
@@ -6238,7 +6281,7 @@ mod tests {
         let (catalog, device, load) = make_whole_resident_bank_load();
         let full_bytes = load.target_weight_demand().unwrap().bytes();
         let mut startup = startup_with_scripted_room(catalog, &device, full_bytes * 2, full_bytes);
-        match startup.claim_target_import(&load) {
+        match startup.claim_target_import(&load, ClaimDemand::default()) {
             Ok(Imported::Planned(_)) => {}
             Ok(Imported::Fitted(slots, host, _)) => {
                 panic!("resident tight fit should admit Planned, got Fitted({slots}, {host})");
@@ -6256,7 +6299,7 @@ mod tests {
         let full_bytes = load.target_weight_demand().unwrap().bytes();
         let mut startup =
             startup_with_scripted_room(catalog, &device, full_bytes * 2, full_bytes.saturating_sub(4096));
-        match startup.claim_target_import(&load) {
+        match startup.claim_target_import(&load, ClaimDemand::default()) {
             Err(LoadError::InsufficientMemory { .. }) => {}
             other => panic!(
                 "resident import one block short must refuse with InsufficientMemory, got {}",
@@ -7376,6 +7419,7 @@ mod tests {
                         scale: 1.0,
                         query: magnitude_family_contracts::IndexerQuery {
                             input: magnitude_family_contracts::IndexerInput::Hidden,
+                            pre_norm: None,
                             projection: WeightDescriptor::stored("blk.0.idx_q", vec![32, h]),
                             norm: magnitude_family_contracts::HeadNorm::None,
                             rounding: magnitude_family_contracts::RowRounding::None,

@@ -965,6 +965,12 @@ export const DownloadFailure = S.Union(
     S.Record({ key: S.String, value: JsonValue }),
   ),
   S.extend(
+    S.TaggedStruct("SourceAccessRefused", {
+      message: S.String,
+    }),
+    S.Record({ key: S.String, value: JsonValue }),
+  ),
+  S.extend(
     S.TaggedStruct("Internal", {
       message: S.String,
     }),
@@ -1809,6 +1815,7 @@ export type HuggingFaceRepositoryCheckEncoded = S.Schema.Encoded<typeof HuggingF
 
 export const HuggingFaceRepositoryCheckRequest = S.Struct({
   architecture: S.optionalWith(S.String, { exact: true, as: "Option" }),
+  background: S.optionalWith(S.Boolean, { exact: true, as: "Option" }),
   commit: S.String,
   repository: S.String,
   restricted: S.Boolean,

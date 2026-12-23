@@ -17,7 +17,7 @@ use super::{AssessmentFit, AssessmentFitVerdict, AssessmentMemoryCharge, Executi
 use crate::assessment::DomainFit;
 use crate::memory::headroom::{
     discrete_host_aperture, discrete_host_aperture_static, static_os_ram_usable,
-    StoreHeadroomInput, StoreReservePolicy,
+    streamable_resident_cushion, StoreHeadroomInput, StoreReservePolicy,
 };
 use crate::memory::ledger::{DeviceLedgers, DeviceReading};
 use crate::platform::{DomainRole, Fit, FitMode, SelectedDevice, is_unified_host};
@@ -132,6 +132,10 @@ pub struct MemoryBudget {
     /// where admitting non-elastic `WholeForm::Resident` above live headroom
     /// exhausts kernel TTM/WDDM pages rather than reclaiming OS page cache (#612).
     allows_startup_fallback: bool,
+    /// OS active reclaim band (`HostSample::reclaim_band`, `0` on discrete VRAM
+    /// and synthetic fixed budgets) used by [`Self::for_streamable_resident`] to
+    /// derive the inelastic operating cushion alongside store `capacity`.
+    reclaim_band: u64,
     /// Maximum size of a single device allocation (`executor.limits().max_allocation`).
     /// Every single allocation (workspace arena, prefill arena, weight tensor,
     /// state slab, graph slot buffer, upload staging) must fit within this ceiling.
@@ -266,6 +270,7 @@ impl MemoryBudget {
             None
         };
         let allows_startup_fallback = host.is_none() && !at.device.is_unwired_unified_host();
+        let reclaim_band = at.device.reclaim_band();
         let max_allocation_bytes = executor.limits().max_allocation.bytes();
         Self {
             device,
@@ -277,6 +282,7 @@ impl MemoryBudget {
             own_host_credit: 0,
             programs_prepared: false,
             allows_startup_fallback,
+            reclaim_band,
             max_allocation_bytes,
         }
     }
@@ -304,6 +310,7 @@ impl MemoryBudget {
             own_host_credit: 0,
             programs_prepared: false,
             allows_startup_fallback: host.is_none(),
+            reclaim_band: 0,
             max_allocation_bytes: device,
         }
     }
@@ -570,7 +577,22 @@ impl MemoryBudget {
                                 }
                             };
                             let reserve = status.sample.host.reclaim_band.min(limit);
-                            limit.saturating_sub(wired.wire_count).saturating_sub(reserve)
+                            // Physical RAM conservation: external wired GPU
+                            // memory cannot exceed live non-free/non-cache
+                            // occupied host RAM (`total - free_beyond_target -
+                            // clean_cache`), matching `State::read` so stale
+                            // dead-process `AGXAccelerator` counters never
+                            // collapse startup `budget_available` to zero while
+                            // avoiding 1 s stale `cold_reclaimable` skew.
+                            let host_used = u64::try_from(
+                                (i128::from(status.sample.host.total)
+                                    - i128::from(status.sample.host.supply.free_beyond_target)
+                                    - i128::from(status.sample.host.supply.clean_cache))
+                                .max(0),
+                            )
+                            .unwrap_or(status.sample.host.total);
+                            let effective_wired = wired.wire_count.min(host_used);
+                            limit.saturating_sub(effective_wired).saturating_sub(reserve)
                         }
                         None => os_static_device_capacity,
                     };
@@ -789,6 +811,7 @@ impl MemoryBudget {
             < device_headroom.resident_budget)
             .then_some(device_headroom.elastic_bank_budget.min(device_available));
         let allows_startup_fallback = host.is_none() && !device_policy.is_unwired_unified();
+        let reclaim_band = device_policy.pinned_reserve(0);
         let max_allocation_bytes = device_headroom.max_allocation_bytes;
         Ok(Self {
             device,
@@ -800,6 +823,7 @@ impl MemoryBudget {
             own_host_credit: 0,
             programs_prepared: false,
             allows_startup_fallback,
+            reclaim_band,
             max_allocation_bytes,
         })
     }
@@ -833,6 +857,37 @@ impl MemoryBudget {
             bounded.unified_host_ram = None;
             bounded.own_host_credit = 0;
         }
+        bounded
+    }
+
+    /// Operating cushion withheld by [`Self::for_streamable_resident`] when a
+    /// streamable MoE falls back from elastic `WholeForm::Bank` to inelastic
+    /// `WholeForm::Resident` (`dev_bank_cache == 0`).
+    pub fn streamable_resident_cushion_bytes(&self) -> u64 {
+        streamable_resident_cushion(self.device.capacity, self.reclaim_band)
+    }
+
+    /// Budget for deciding whether a streamable MoE should lock all experts
+    /// permanently as inelastic `WholeForm::Resident` (`dev_bank_cache == 0`,
+    /// zero elastic shrink capacity) instead of streaming (`PlanForm::Streamed`).
+    ///
+    /// Builds on [`Self::for_streamable_whole`] and withholds
+    /// [`Self::streamable_resident_cushion_bytes`] from `device.available` and
+    /// `device.capacity` so a streamable MoE that misses elastic
+    /// `WholeForm::Bank` never locks into inelastic `WholeForm::Resident` with
+    /// `<1%` margin and crashes with `FloorShort` on Request 1 at the first OS
+    /// RAM jitter or `dev_guarantee` spike, while models with ample headroom
+    /// still choose `WholeForm::Resident` cleanly.
+    pub fn for_streamable_resident(&self) -> Self {
+        let mut bounded = self.for_streamable_whole();
+        let cushion = streamable_resident_cushion(bounded.device.capacity, self.reclaim_band);
+        bounded.device.available = bounded.device.available.saturating_sub(cushion);
+        bounded.device.capacity = bounded.device.capacity.saturating_sub(cushion);
+        // Never admit inelastic `WholeForm::Resident` via startup-only fallback
+        // above live headroom minus the cushion on a streamable MoE: elastic
+        // `PlanForm::Streamed` can hold nearly all experts with full
+        // `FloorShort` immunity instead of locking in with zero shrink room.
+        bounded.allows_startup_fallback = false;
         bounded
     }
 
@@ -930,9 +985,7 @@ impl MemoryBudget {
                     (None, Some(os)) => {
                         let total_margin = i128::from(budget.device.available) - i128::from(total);
                         let os_margin = i128::from(os.available) - i128::from(host);
-                        if total_margin <= os_margin {
-                            vec![domain_fit(budget.device, store, total)?]
-                        } else {
+                        if os_margin < 0 && os_margin < total_margin {
                             vec![domain_fit(
                                 StoreBudget {
                                     role: DomainRole::Allocation,
@@ -941,6 +994,8 @@ impl MemoryBudget {
                                 host_ram,
                                 host,
                             )?]
+                        } else {
+                            vec![domain_fit(budget.device, store, total)?]
                         }
                     }
                     (None, None) => vec![domain_fit(budget.device, store, total)?],
@@ -1349,6 +1404,7 @@ pub struct MeshBudget {
     programs_prepared: bool,
     /// Whether `place_whole_streamable` may use startup-only resident fallback.
     allows_startup_fallback: bool,
+    reclaim_band: Vec<u64>,
     /// Per-rank maximum single device allocation bytes (`len == devices.len()`).
     pub max_allocation_bytes: Vec<u64>,
 }
@@ -1367,6 +1423,7 @@ impl MeshBudget {
             own_host_credit: budget.own_host_credit,
             programs_prepared: budget.programs_prepared,
             allows_startup_fallback: budget.allows_startup_fallback,
+            reclaim_band: vec![budget.reclaim_band],
             max_allocation_bytes: vec![budget.max_allocation_bytes],
         }
     }
@@ -1383,6 +1440,7 @@ impl MeshBudget {
         }
         let devices = budgets.iter().map(|b| b.device).collect();
         let bank_device_available = budgets.iter().map(|b| b.bank_device_available).collect();
+        let reclaim_band = budgets.iter().map(|b| b.reclaim_band).collect();
         let max_allocation_bytes = budgets.iter().map(|b| b.max_allocation_bytes).collect();
         let host = budgets.iter().filter_map(|b| b.host).reduce(|a, b| StoreBudget {
             store: a.store.or(b.store),
@@ -1422,6 +1480,7 @@ impl MeshBudget {
             own_host_credit,
             programs_prepared,
             allows_startup_fallback,
+            reclaim_band,
             max_allocation_bytes,
         })
     }
@@ -1435,6 +1494,7 @@ impl MeshBudget {
             ));
         }
         let bank_device_available = vec![None; devices.len()];
+        let reclaim_band = vec![0; devices.len()];
         let max_allocation_bytes = devices.clone();
         Ok(Self {
             devices: devices
@@ -1459,6 +1519,7 @@ impl MeshBudget {
             own_host_credit: 0,
             programs_prepared: false,
             allows_startup_fallback: host.is_none(),
+            reclaim_band,
             max_allocation_bytes,
         })
     }
@@ -1526,6 +1587,7 @@ impl MeshBudget {
             own_host_credit: self.own_host_credit,
             programs_prepared: self.programs_prepared,
             allows_startup_fallback: self.allows_startup_fallback,
+            reclaim_band: self.reclaim_band.get(rank).copied().unwrap_or(0),
             max_allocation_bytes,
         })
     }
@@ -1877,6 +1939,7 @@ mod elastic_bank_budget_tests {
         let m4_est = m4_ledgers.device().estimate();
         assert_eq!(m4_live_status.device.available, m4_live_ledger.device.available);
         assert_eq!(m4_live_status.for_streamable_whole().device.available, m4_live_ledger.for_streamable_whole().device.available);
+        assert_eq!(m4_live_status.for_streamable_resident().device.available, m4_live_ledger.for_streamable_resident().device.available);
         assert_eq!(m4_live_status.for_elastic_bank().device.available, m4_est.bank_budget());
         assert_eq!(m4_live_ledger.for_elastic_bank().device.available, m4_est.bank_budget());
 
@@ -2022,6 +2085,7 @@ mod elastic_bank_budget_tests {
                 recorded_graph_upload_bytes: 0,
                 qualification_peak_bytes: 0,
                 target_upload_peak_bytes: 0,
+                target_staging_peak_bytes: 0,
                 head_upload_peak_bytes: 0,
                 component_upload_bytes: 0,
                 vision_runtime_graph: crate::VisionGraphRuntimeBounds::default(),

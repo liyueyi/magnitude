@@ -619,9 +619,10 @@ impl ExecutionPlanDraft {
         bound: Option<WeightBound>,
         budget: &super::MemoryBudget,
     ) -> Result<Unplaced<C>, PlanError> {
+        let draft = self.with_streamed_embedding(definition)?.unwrap_or(self);
         let capacity = budget.capacity();
-        match self.bank_ceiling(definition, HeldBound::of(bound, capacity), None)? {
-            Ok(ceiling) => Ok(Unplaced { draft: self, ceiling, bound, held: HeldCharges::default(), short: None }),
+        match draft.bank_ceiling(definition, HeldBound::of(bound, capacity), None)? {
+            Ok(ceiling) => Ok(Unplaced { draft, ceiling, bound, held: HeldCharges::default(), short: None }),
             Err(no) => Err(refusal(no)),
         }
     }
@@ -728,10 +729,24 @@ impl ExecutionPlanDraft {
                         Err(_) => {}
                     }
                 }
+                if matches!(outcome, Err(NoBank::Short { .. })) {
+                    if let Some(streamed) = self.with_streamed_embedding(definition)? {
+                        let retry = streamed.place(definition, bound, prices, held, budget, confirm)?;
+                        if matches!(retry.outcome, Placing::Whole { .. }) {
+                            return Ok(retry);
+                        }
+                    }
+                }
                 return match outcome {
                     Ok((draft, charge, found)) => placed(figures, Placing::Whole { draft, charge, found }),
                     Err(no) => placed(figures, Placing::None(no)),
                 };
+            }
+            Err(no @ NoBank::Bound { .. }) => {
+                if let Some(streamed) = self.with_streamed_embedding(definition)? {
+                    return streamed.place(definition, bound, prices, held, budget, confirm);
+                }
+                return placed(figures, Placing::None(no));
             }
             Err(no) => return placed(figures, Placing::None(no)),
         };
@@ -745,7 +760,6 @@ impl ExecutionPlanDraft {
             bound,
             held,
             &whole_budget,
-            false,
             confirm,
             &mut figures,
         )? {
@@ -784,7 +798,6 @@ impl ExecutionPlanDraft {
                     bound,
                     held,
                     &whole_budget,
-                    false,
                     confirm,
                     &mut stepped_figures,
                 )? {
@@ -831,7 +844,6 @@ impl ExecutionPlanDraft {
                     bound,
                     held,
                     &whole_budget,
-                    false,
                     confirm,
                     &mut stepped_figures,
                 )? {
@@ -842,37 +854,10 @@ impl ExecutionPlanDraft {
                 }
             }
         }
-        // On OS-reclaimable unified memory (`whole_budget.allows_startup_fallback()`
-        // — macOS Metal `WiredUnified` and CPU-only `Host`), where OS page cache
-        // can reclaim as elastic KV grows on demand, allow the startup-demand
-        // fallback only after full-demand resident placement (including the
-        // drafting-slot and prefill-row step-downs) did not fit live headroom.
-        // Never apply startup fallback on discrete GPUs (`host.is_some()`) OR
-        // driver-grant-capped unwired unified APUs (Linux `amdgpu` TTM / Windows
-        // WDDM `UnwiredUnified`): kernel TTM/WDDM ceilings are not reclaimable OS
-        // page cache, and admitting non-elastic `WholeForm::Resident` above live
-        // headroom exhausts TTM/VRAM instead of streaming cleanly (#612).
-        if whole_budget.allows_startup_fallback() && whole_budget.live_below_capacity() {
-            let mut fallback_figures = PlacementFigures {
-                pricing: self.device.graph_pricing,
-                form: None,
-                bank: None,
-                resident: None,
-            };
-            match self.try_place_whole_streamable(
-                &ceiling,
-                definition,
-                bound,
-                held,
-                &whole_budget,
-                true,
-                confirm,
-                &mut fallback_figures,
-            )? {
-                Ok((draft, charge, found)) => {
-                    return placed(fallback_figures, Placing::Whole { draft, charge, found });
-                }
-                Err(short) => keep_closer(&mut last_short, short),
+        if let Some(streamed) = self.with_streamed_embedding(definition)? {
+            let retry = streamed.place(definition, bound, prices, held, budget, confirm)?;
+            if matches!(retry.outcome, Placing::Whole { .. }) {
+                return Ok(retry);
             }
         }
         placed(figures, Placing::Short { ceiling, short: last_short })
@@ -886,14 +871,13 @@ impl ExecutionPlanDraft {
         bound: HeldBound,
         held: &mut HeldCharges<C>,
         whole_budget: &super::MemoryBudget,
-        allow_startup_fallback: bool,
         confirm: &mut impl FnMut(&Self, &AssessmentMemoryCharge) -> Result<Result<T, NonZeroU64>, E>,
         figures: &mut PlacementFigures,
     ) -> Result<Result<(Self, C, T), Option<(u64, u64)>>, E> {
         let mut last_short = None;
         let experts = ceiling.whole.bank().max_slots();
         let whole_cap = self.whole_pass_cap(definition)?;
-        if !allow_startup_fallback && ceiling.whole.bank().whole_at(ceiling.ceiling) {
+        if ceiling.whole.bank().whole_at(ceiling.ceiling) {
             let mut fitting = Vec::new();
             for pass in super::pass_ladder(ceiling.places.min(whole_cap)) {
                 let draft = ceiling.whole.resized(experts, experts, pass)?;
@@ -919,27 +903,21 @@ impl ExecutionPlanDraft {
                 }
             }
         }
-        let mut startup_fallback: Option<Box<(Self, C, super::WholeFit)>> = None;
+        // Inelastic `WholeForm::Resident` holds zero elastic expert-bank cache
+        // (`dev_bank_cache == 0`). When a streamable MoE falls back here after
+        // elastic `WholeForm::Bank` missed (or was ineligible), require the
+        // inelastic operating cushion (`for_streamable_resident()`) with no
+        // startup-only fallback so tight loads choose elastic
+        // `PlanForm::Streamed` instead of crashing with `FloorShort` on
+        // Request 1 at the first OS RAM jitter or `dev_guarantee` rise.
+        let resident_budget = whole_budget.for_streamable_resident();
         for places in self.whole_chains(definition, bound)?.into_iter().flatten() {
             let resident = self.held_whole_at(definition, places)?;
-            let charge = held.charge(definition, &resident, whole_budget)?;
-            let fit = whole_budget.fit_whole_resident(&resident, charge.charge(), places)?;
+            let charge = held.charge(definition, &resident, &resident_budget)?;
+            let fit = resident_budget.fit_whole_resident(&resident, charge.charge(), places)?;
             figures.resident = Some(Need { fit: Some(fit), terms: NeedTerms::of(&resident, charge.charge())? });
             if fit.short.is_some() {
-                if allow_startup_fallback
-                    && whole_budget.allows_startup_fallback()
-                    && whole_budget.live_below_capacity()
-                    && whole_budget.fits_resident_capacity(&resident, charge.charge(), places)?
-                {
-                    let startup_fit = whole_budget.fit_startup(&resident, charge.charge())?;
-                    if startup_fit.short.is_some() {
-                        last_short = Some((startup_fit.limiting_required, startup_fit.limiting_available));
-                    } else if startup_fallback.is_none() {
-                        startup_fallback = Some(Box::new((resident, charge, startup_fit)));
-                    }
-                } else {
-                    last_short = Some((fit.limiting_required, fit.limiting_available));
-                }
+                last_short = Some((fit.limiting_required, fit.limiting_available));
             } else {
                 match confirm(&resident, charge.charge())? {
                     Ok(found) => {
@@ -949,19 +927,6 @@ impl ExecutionPlanDraft {
                     Err(_) => {
                         last_short = Some((fit.limiting_required, fit.limiting_available));
                     }
-                }
-            }
-        }
-        if let Some(fallback) = startup_fallback {
-            let (resident, charge, fit) = *fallback;
-            figures.resident = Some(Need { fit: Some(fit), terms: NeedTerms::of(&resident, charge.charge())? });
-            match confirm(&resident, charge.charge())? {
-                Ok(found) => {
-                    figures.form = Some(WholeForm::Resident);
-                    return Ok(Ok((resident, charge, found)));
-                }
-                Err(_) => {
-                    last_short = Some((fit.limiting_required, fit.limiting_available));
                 }
             }
         }
@@ -988,6 +953,18 @@ impl ExecutionPlanDraft {
         budget: &super::MemoryBudget,
         confirm: &mut impl FnMut(&Self, &AssessmentMemoryCharge) -> Result<Result<T, NonZeroU64>, E>,
     ) -> Result<Result<(Self, C, T), NoBank>, E> {
+        // Once experts stream from storage, reclaim any untied target
+        // embedding opportunistically held whole on Metal (`Layout::Rows32`):
+        // keeping a ~500 MB embedding table whole steals resident expert slots
+        // (~7 slots on Qwen4-35B-A3B), costing far more in expert SSD misses
+        // than streaming the embedding costs under Metal's host-held `HoldQueue`.
+        if let Some(streamed) = self.with_streamed_embedding(definition)? {
+            let streamed_ceiling = match streamed.bank_ceiling(definition, bound, Some(prices))? {
+                Ok(c) => c,
+                Err(no) => return Ok(Err(no)),
+            };
+            return streamed.streamed_in(streamed_ceiling, bound, definition, prices, held, budget, confirm);
+        }
         // `AdaptiveWidened` extends linear verify capacity (e.g. `M = 16` for
         // zero-cost PLD leaf-grafting) for resident/whole-bank loads where
         // wider verify rows carry zero streaming tax. Once experts stream from
@@ -1619,6 +1596,17 @@ impl ExecutionPlanDraft {
         }
     }
 
+    /// Re-stream the target's untied embedding table when this draft carries a
+    /// streamed fallback (opportunistically whole on Metal `Layout::Rows32`),
+    /// rebuilding its target program plan to match.
+    fn with_streamed_embedding(&self, definition: &ModelDefinition) -> Result<Option<Self>, PlanError> {
+        let Some(load) = (*self.load).clone().with_streamed_embedding() else {
+            return Ok(None);
+        };
+        let programs = load.program_plan(definition, self.policy.codec)?;
+        Ok(Some(self.with_load_and_programs(load, programs)))
+    }
+
     /// Clone this draft's metadata and programs with a replacement `load`,
     /// avoiding cloning and immediately dropping `self.load`.
     fn with_load(&self, load: ModelLoadPlan) -> Self {
@@ -1987,6 +1975,7 @@ impl ExecutionPlanDraft {
         linked_host: bool,
         fits_within: u64,
         slot_margin: u64,
+        whole_cap: PassLaunches,
         short_whole_reserve: Option<u64>,
     ) -> Result<Option<FittedPassCandidate>, PlanError> {
         let mut fitted: Option<FittedPassCandidate> = None;
@@ -2090,7 +2079,17 @@ impl ExecutionPlanDraft {
                     .bank()
                     .tier_block_bytes(crate::planning::BankTier::Bank)
                     .saturating_mul(2);
-                if one_place_idle.saturating_add(short_margin) > short_headroom {
+                let required_short_idle = if pass > whole_cap {
+                    // Beyond `whole_cap`, wider passes only exist to amortize
+                    // streamed misses; when the bank runs whole at short
+                    // contexts, require the full `pass`-place `idle_class` to
+                    // fit beside the whole bank so multi-place prefill never
+                    // bloats into a 2-4 GB arena that evicts `RunStage::Resident`.
+                    one_place_idle.max(idle_class)
+                } else {
+                    one_place_idle
+                };
+                if required_short_idle.saturating_add(short_margin) > short_headroom {
                     continue;
                 }
             }
@@ -2234,9 +2233,13 @@ impl ExecutionPlanDraft {
     ) -> Result<Box<TightenedBankFloor>, PlanError> {
         let bank = whole.bank();
         let reserved = |slots| bank.resident_charge(slots).map_err(PlanError::ResourcePlanning);
+        let floor_direct = !whole.device.backend().graphs_update_in_flight();
+        let make_floor = |slots: u64, ceiling: u64| {
+            whole.resized_with(slots, ceiling, PassLaunches::FLOOR, floor_direct, 1, false, false, definition)
+        };
         let mut effective_ceiling = initial_ceiling;
         let mut points = rising(bank.floor(), effective_ceiling, &reserved)?;
-        let mut mandatory = whole.resized(points[0], effective_ceiling, PassLaunches::FLOOR)?;
+        let mut mandatory = make_floor(points[0], effective_ceiling)?;
         let mut structure = crate::assessment::StructuralCharge::of_for_budget(definition, &mandatory, budget)
             .map_err(charge_error)?;
         let mut floor_charge = structure.charge(definition, &mandatory).map_err(charge_error)?;
@@ -2262,35 +2265,35 @@ impl ExecutionPlanDraft {
         let reachable = reachable_in(&floor_charge, effective_ceiling, points[0])?;
         if reachable < effective_ceiling {
             let dropped_homes = bank.whole_at(effective_ceiling) && !bank.whole_at(reachable);
-            let prev_ceiling = effective_ceiling;
             effective_ceiling = reachable;
             points = rising(bank.floor(), effective_ceiling, &reserved)?;
+            mandatory = make_floor(points[0], effective_ceiling)?;
             if dropped_homes {
                 // Dropping below `max_slots` flips `may_hold_homes()` from
                 // `true` to `false`, removing unused `RunStage::Resident`
                 // graphs and enabling `shared_decode_stage_bytes`. Rebuild
-                // `mandatory`, `structure`, and `floor_charge` so every pass
-                // candidate and `settle_bank_at` match bit-for-bit.
-                mandatory = whole.resized(points[0], effective_ceiling, PassLaunches::FLOOR)?;
-                structure = crate::assessment::StructuralCharge::of_for_budget(definition, &mandatory, budget)
-                    .map_err(charge_error)?;
+                // `structure` (reusing non-target families and target layout
+                // cache) and `floor_charge` so every pass candidate and
+                // `settle_bank_at` match bit-for-bit.
+                structure = structure.at_pass(definition, &mandatory).map_err(charge_error)?;
                 floor_charge = structure.charge(definition, &mandatory).map_err(charge_error)?;
                 let reclamped = reachable_in(&floor_charge, effective_ceiling, points[0])?;
                 if reclamped < effective_ceiling {
-                    let vram_stage_changed = (effective_ceiling >= 32) != (reclamped >= 32);
                     effective_ceiling = reclamped;
                     points = rising(bank.floor(), effective_ceiling, &reserved)?;
-                    mandatory = whole.resized(points[0], effective_ceiling, PassLaunches::FLOOR)?;
-                    if vram_stage_changed {
-                        floor_charge = structure.charge(definition, &mandatory).map_err(charge_error)?;
-                    }
-                }
-            } else {
-                let vram_stage_changed = (prev_ceiling >= 32) != (effective_ceiling >= 32);
-                mandatory = whole.resized(points[0], effective_ceiling, PassLaunches::FLOOR)?;
-                if vram_stage_changed {
+                    mandatory = make_floor(points[0], effective_ceiling)?;
                     floor_charge = structure.charge(definition, &mandatory).map_err(charge_error)?;
                 }
+            } else {
+                // Re-derive `floor_charge` against the tightened `mandatory`
+                // load (e.g., if `vram_stage_bytes()` dropped to 0 when
+                // `effective_ceiling` fell below the staging threshold).
+                // `StructuralCharge::charge` keys its cached load terms on
+                // `PreparedLoadKey` (including `ceiling`), and
+                // `StructuralCharge::at_pass` rebuilds every load/process term
+                // through `StructuralCharge::with_graph`, so pass pricing and
+                // `settle_bank_at` match bit-for-bit by construction.
+                floor_charge = structure.charge(definition, &mandatory).map_err(charge_error)?;
             }
         }
         Ok(Box::new(TightenedBankFloor {
@@ -2411,21 +2414,28 @@ impl ExecutionPlanDraft {
             None
         };
         let mut chosen: Option<ChosenPassCandidate> = None;
+        let floor_direct = !backend.graphs_update_in_flight();
         for pass in super::pass_ladder(*places) {
             // On backends whose graphs cannot update in flight (CUDA), always
-            // submit multi-launch prefill plans directly (`direct_prefill_once
-            // = true`) rather than recording per-slot device graph executables:
-            // prefill kernels (M >= 65) run orders of magnitude longer than a
-            // direct launch, while recording/updating/evicting multi-pass
-            // prefill graphs triggers repeated `device.drain()` and
-            // `cuGraphInstantiate` stalls and wastes graph-pool VRAM.
+            // submit streamed prefill plans directly (`direct_prefill_once = true`,
+            // including `PassLaunches::FLOOR`) rather than recording per-slot
+            // device graph executables: prefill kernels (M >= 65) run orders of
+            // magnitude longer than a direct launch, while recording/updating/
+            // evicting prefill graphs triggers repeated `device.drain()` and
+            // `cuGraphInstantiate` stalls, wastes graph-pool VRAM, and would
+            // otherwise make `PassLaunches::FLOOR` cost more mandatory VRAM than
+            // `pass > 1`.
             // Only when headroom cannot hold unchunked device-resident
             // `merged.experts` (`(true, 1, false)`) do we step `pass_chunk_div`
             // (`2`, `4`) on CUDA and finally fall back to host-mapped shared
             // memory (`pass_experts_shared = true`) on split discrete devices
             // with spare host RAM.
             let candidates: &[(bool, u64, bool)] = if pass == PassLaunches::FLOOR {
-                &[(false, 1, false)]
+                if floor_direct {
+                    &[(true, 1, false)]
+                } else {
+                    &[(false, 1, false)]
+                }
             } else if backend.supports_prefill_chunk_div() && linked_host {
                 &[
                     (true, 1, false),
@@ -2457,6 +2467,7 @@ impl ExecutionPlanDraft {
                 linked_host,
                 fits_within,
                 slot_margin,
+                whole_cap,
                 short_whole_reserve,
             )?;
             let Some(FittedPassCandidate {
@@ -3461,6 +3472,13 @@ impl ExecutionPlan {
         &self.load
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_prefill_idle_class_bytes(&mut self, bytes: u64) {
+        if let Some(bank) = self.load.bank.as_mut() {
+            bank.prefill_idle_class_bytes = bytes;
+        }
+    }
+
     pub fn programs(&self) -> &ProgramPlan {
         &self.programs
     }
@@ -3493,9 +3511,11 @@ impl ExecutionPlan {
 ///   streamed layer `2` cuts (`1` host-gate `wait_event` cut + `1` AGX
 ///   indirect-dispatch cut) + `1` site-gate cut per CPU-sited layer.
 /// - Pipelined target decode: `decode_step_cbs * limits.flights().groups()`.
-/// - Streamed/chained prefill: `SubmissionChunks::count(places * (blocks + 2))`
+/// - Streamed/chained prefill: `SubmissionChunks::count_prefill(places * (blocks + 2))`
 ///   base submissions + `places * host_tables` gate cuts + per streamed layer
-///   `windows * (1 + 2 * window_rounds + 1 + has_host_tier) + 1` fill/cut CBs +
+///   `fill_places * (windows * (1 + 2 * window_rounds + 1 + has_host_tier) + 1)`
+///   fill/cut CBs (where `fill_places = 1` under `tier_copy_dma` and `places`
+///   when fills run per-place on the compute queue, e.g. Metal) +
 ///   `(groups - 1) * decode_step_cbs` for any concurrent pipelined step.
 /// - Concurrent non-target submissions from `limits.class_slots(places,
 ///   fronts)`: readout + drafter (if enabled) + vision (if enabled) + state +
@@ -3539,7 +3559,11 @@ fn command_buffer_capacity(
             .saturating_add(1)
             .saturating_add(tier_indirect);
         let per_layer = windows.saturating_mul(per_window).saturating_add(1);
-        layers.saturating_mul(per_layer)
+        // On backends where `OnceStage::Fill` shares the compute queue
+        // (`!tier_copy_dma`, e.g. Metal), `run_sets` submits one fill (with
+        // pre-fill flush + round cuts) per chain place per window per layer.
+        let fill_places = if bank.tier_copy_dma() { 1 } else { places };
+        layers.saturating_mul(fill_places).saturating_mul(per_layer)
     });
     let chain_in_flight = chain_chunks
         .saturating_add(places.saturating_mul(host_tables))
@@ -3570,17 +3594,23 @@ fn command_buffer_capacity(
 /// Structural key for a cached banked charge: every field of a draft's bank
 /// and policy that [`AssessmentMemoryCharge::at_bank_slots`] cannot derive
 /// from a previously certified charge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct BankChargeKey {
     pass: PassLaunches,
     direct_prefill_once: bool,
     pass_chunk_div: u64,
     pass_experts_shared: bool,
     has_draft_shortlist: bool,
+    streamed_embedding: bool,
     resident: bool,
+    may_hold_homes: bool,
+    places: u64,
+    mapped_bank: bool,
+    vram_stage_bytes: u64,
     window_slots: u64,
     decode_rows: u64,
     paths: super::BankPaths,
+    sites: super::BankSites,
     limits: ResourceLimits,
     method: PlannedMethod,
 }
@@ -3591,6 +3621,7 @@ struct WholeChargeKey {
     limits: ResourceLimits,
     method: PlannedMethod,
     device_available: u64,
+    streamed_embedding: bool,
 }
 
 /// The charge of each way [`ExecutionPlanDraft::with_held_experts`] holds
@@ -3649,6 +3680,7 @@ impl<C: HeldCharge> HeldCharges<C> {
                 limits: draft.policy.limits,
                 method: draft.policy.method,
                 device_available: budget.available(),
+                streamed_embedding: draft.load.has_streamed_embedding(),
             };
             return match &self.whole {
                 Some((of, whole)) if *of == structure => Ok(whole.clone()),
@@ -3661,10 +3693,16 @@ impl<C: HeldCharge> HeldCharges<C> {
             pass_chunk_div: bank.pass_chunk_div,
             pass_experts_shared: bank.pass_experts_shared,
             has_draft_shortlist: draft.load.has_draft_shortlist(),
+            streamed_embedding: draft.load.has_streamed_embedding(),
             resident: bank.resident,
+            may_hold_homes: bank.may_hold_homes(),
+            places: bank.places,
+            mapped_bank: bank.mapped_bank,
+            vram_stage_bytes: bank.vram_stage_bytes().map_err(PlanError::ResourcePlanning)?,
             window_slots: bank.window_slots(),
             decode_rows: bank.decode_rows(),
             paths: bank.paths,
+            sites: bank.sites.clone(),
             limits: draft.policy.limits,
             method: draft.policy.method,
         };
@@ -5934,8 +5972,12 @@ mod tests {
             let assessed_ok = assessed_bank(&definition, &draft_ok).map(|bank| (bank.slots, bank.ceiling, bank.host_slots));
             assert_eq!(assessed_ok, Some((256, 256, 0)), "{backend:?}: assessed_bank holds whole at exact boundary {boundary}");
 
-            // One byte under the whole boundary: neither `with_bank` nor
-            // `assessed_bank` may hold the bank whole.
+            // One byte under the whole boundary: neither `with_bank` (at
+            // unstepped `LIMITS.max_prefill_rows`) nor `assessed_bank` may
+            // hold the bank whole. When inelastic `WholeForm::Resident` is
+            // rejected by `for_streamable_resident()`, `with_bank` may still
+            // legitimately step `max_prefill_rows` down (512 -> 256) to fit
+            // elastic `WholeForm::Bank`.
             let under = boundary - 1;
             let draft_under = prepare(&granted(Some(under)).2);
             if let Ok(planned_under) = draft_under
@@ -5943,9 +5985,12 @@ mod tests {
                 .with_bank::<AssessmentMemoryCharge>(&definition, None, &pending())
             {
                 assert_ne!(
-                    whole(planned_under.draft()),
-                    Some((256, 256, 0)),
-                    "{backend:?}: with_bank must not hold whole one byte under boundary ({under})"
+                    (
+                        whole(planned_under.draft()),
+                        planned_under.draft().policy().limits().max_prefill_rows,
+                    ),
+                    (Some((256, 256, 0)), LIMITS.max_prefill_rows),
+                    "{backend:?}: with_bank must not hold whole at unstepped max_prefill_rows one byte under boundary ({under})"
                 );
             }
             let assessed_under = assessed_bank(&definition, &draft_under).map(|bank| (bank.slots, bank.ceiling, bank.host_slots));
@@ -6659,6 +6704,67 @@ mod tests {
                 "layers={layers}, groups={groups}: derived {derived} < decode minimum {decode_minimum}"
             );
         }
+
+        // Multi-place Metal chains (`!tier_copy_dma`) run fills per place on
+        // the compute queue: `command_buffer_capacity` must scale
+        // `streamed_chain_cuts` by `places` so `newCommandQueueWithMaxCommandBufferCount:`
+        // never deadlocks mid-prefill behind an unopened host gate.
+        let multi_place_draft = |context_limit: u64, chain_places: usize| {
+            let mut definition = routed_fixture_definition(RoutedShape {
+                layers: 16,
+                experts: 16,
+                selected: 2,
+                hidden: 256,
+                intermediate: 256,
+            });
+            definition.decoder.context_limit = context_limit;
+            let manifest = gemma_moe_fixture_manifest(&definition);
+            let limits = ResourceLimits {
+                chain_capacity: std::num::NonZeroUsize::new(chain_places).unwrap(),
+                ..LIMITS
+            };
+            ExecutionPlanner::prepare(
+                &device,
+                &manifest,
+                &definition,
+                ComponentSelection { head: false, vision: false },
+                ExecutionPath::Native,
+                PlannedMethod::Plain,
+                KvCodec::Dense,
+                limits,
+            )
+            .unwrap()
+            .streaming::<AssessmentMemoryCharge>(&definition, None, &budget)
+            .unwrap()
+            .streamed(&definition, &synthetic(), &budget)
+            .unwrap()
+            .into_draft()
+        };
+        let streamed_p1 = multi_place_draft(512, 1);
+        let streamed_p4 = multi_place_draft(2048, 4);
+        let bank_p1 = streamed_p1.load().expert_bank().expect("streamed bank (1 place)");
+        let bank_p4 = streamed_p4.load().expert_bank().expect("streamed bank (multi-place)");
+        assert!(!bank_p4.tier_copy_dma(), "Metal fixture must not use tier_copy_dma");
+        let places_1 = usize::try_from(bank_p1.places).unwrap();
+        let places_4 = usize::try_from(bank_p4.places).unwrap();
+        assert_eq!(places_1, 1, "expected 1-place bank plan at context_limit=512");
+        assert!(places_4 > 1, "expected multi-place bank plan at context_limit=2048, got places={places_4}");
+        let per_window = 1
+            + usize::try_from(bank_p4.window_rounds()).unwrap() * 2
+            + 1
+            + usize::from(bank_p4.host_slots > 0);
+        let per_layer = usize::try_from(bank_p4.windows()).unwrap() * per_window + 1;
+        let expected_chain_cuts = bank_p4.layers().len() * places_4 * per_layer;
+        let cap_p1 = cap(&streamed_p1);
+        let cap_p4 = cap(&streamed_p4);
+        assert!(
+            cap_p4 >= expected_chain_cuts,
+            "multi-place capacity {cap_p4} must cover per-place chain fill cuts {expected_chain_cuts}"
+        );
+        assert!(
+            cap_p4 > cap_p1,
+            "multi-place capacity ({cap_p4}, places={places_4}) must strictly exceed single-place ({cap_p1}, places={places_1})"
+        );
     }
 
     #[test]
@@ -8035,6 +8141,24 @@ mod tests {
             "just-under-bound budget must step down below pass=8, got {:?}",
             under_bank.pass,
         );
+
+        // 5) Floor-exact budget (`m8_shared_tight_bytes`, zero spare headroom):
+        // stepping down to `PassLaunches::FLOOR` on CUDA must keep
+        // `direct_prefill_once == true` so mandatory `recorded_graph_bytes`
+        // never jumps above `pass > 1` and refuses to load.
+        let floor_budget = super::MemoryBudget::fixed(m8_shared_tight_bytes, Some(32_u64 << 30));
+        let (floor_planned, ()) = draft
+            .with_held_experts(&definition, bound, &synthetic(), &floor_budget, |d, c| {
+                Ok::<_, PlanError>(floor_budget.fit_whole(d, c)?.short.map_or(Ok(()), Err))
+            })
+            .unwrap()
+            .expect("PassLaunches::FLOOR on CUDA must fit within direct_prefill_once mandatory bytes");
+        let floor_bank = floor_planned.draft().load().expert_bank().unwrap();
+        assert_eq!(floor_bank.pass, PassLaunches::FLOOR);
+        assert!(
+            floor_bank.direct_prefill_once,
+            "PassLaunches::FLOOR on CUDA must keep direct_prefill_once=true"
+        );
     }
 
     /// Combined tight-UMA Lane B + Lane C boundary fixture (`ms6xtj`): forces a
@@ -9276,8 +9400,21 @@ mod tests {
         assert!(whole.bank().whole_at(whole_max), "setup: uncapped ceiling reaches whole");
         let whole_device_weights = whole.load().device_weight_bytes(true).unwrap();
 
-        // Compute the irreducible short-context steady-state bytes at whole (`whole_max`).
-        let floor_draft = whole.resized(whole.bank().floor(), whole_max, PassLaunches::FLOOR).unwrap();
+        // Compute the irreducible short-context steady-state bytes at whole (`whole_max`),
+        // matching `tighten_reachable_ceiling`'s `PassLaunches::FLOOR` form (`direct_prefill_once`).
+        let floor_direct = !whole.device.backend().graphs_update_in_flight();
+        let floor_draft = whole
+            .resized_with(
+                whole.bank().floor(),
+                whole_max,
+                PassLaunches::FLOOR,
+                floor_direct,
+                1,
+                false,
+                false,
+                &def,
+            )
+            .unwrap();
         let large_budget = super::MemoryBudget::fixed(large_cap, Some(64 << 30));
         let floor_charge = crate::assessment::StructuralCharge::of_for_budget(&def, &floor_draft, &large_budget)
             .unwrap()
@@ -9422,6 +9559,390 @@ mod tests {
             "whole-resident bank must keep 0 B vram_stage"
         );
         assert!(whole_bank.layout().unwrap().vram_stage.is_none());
+    }
+
+    /// Issue #671 regression: when `tighten_reachable_ceiling` lowers a partial
+    /// CUDA bank's ceiling across the `vram_stage` threshold (`initial_ceiling
+    /// >= 32` tightened to `effective_ceiling < 32`, with `initial_ceiling <
+    /// max_slots` so `dropped_homes == false`):
+    /// 1. Previously, `StructuralCharge::charge` keyed its cached load terms
+    ///    only on `(bank.slots, bank.host_slots)` (ignoring `bank.ceiling`),
+    ///    and `StructuralCharge::at_pass` hand-copied `self.prepared_components`
+    ///    from the pre-tightened `FLOOR` structure — so every pass candidate
+    ///    (`PassLaunches(8)`, `PassLaunches(16)`, ...) still charged
+    ///    `vram_stage_bytes()` while `settle_bank_at` recomputed a fresh
+    ///    `StructuralCharge::of_for_budget` with `vram_stage_bytes() == 0`,
+    ///    panicking at `assert_eq!(mandatory_bytes, priced)` by exact
+    ///    `vram_stage_bytes()`.
+    /// 2. With `PreparedLoadKey` and single-owner `StructuralCharge::with_graph`
+    ///    in `at_pass`, `settle_bank` settles cleanly at `pass > FLOOR` with
+    ///    `assert_eq!(mandatory_bytes, priced)` intact, `charge` and `at_pass`
+    ///    agree bit-for-bit with `of_for_budget`, and `HeldCharges` never
+    ///    collides across `may_hold_homes` or `vram_stage_bytes` changes.
+    #[test]
+    fn settle_bank_tightens_ceiling_across_vram_stage_threshold_without_pricing_drift() {
+        use crate::planning::fixtures::{LIMITS, RoutedShape, gemma_moe_fixture_manifest, routed_fixture_definition};
+        use magnitude_cost_model::ReadLine;
+
+        let (_, _, device) = recorded(
+            seismic::fixtures::recorded::rtx3090(),
+            BackendName::Cuda,
+            64 << 30,
+            RTX3090_CUDA_GRAPHS,
+        );
+        let mut def = routed_fixture_definition(RoutedShape {
+            layers: 8,
+            experts: 128,
+            selected: 4,
+            hidden: 2048,
+            intermediate: 512,
+        });
+        def.decoder.context_limit = 8_192;
+        let manifest = gemma_moe_fixture_manifest(&def);
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &def,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+
+        let mut figures = crate::assessment::synthetic::streamed_figures();
+        figures.transfer = Some(ReadLine::new(0.0, 1.0 / 28.80e9).unwrap());
+        figures.sm_pull_bulk = Some(ReadLine::new(0.0, 1.0 / 11.01e9).unwrap());
+        figures.transfer_stall_share = Some(0.06);
+        let costs = crate::assessment::synthetic::costs();
+        let steps = costs.clone();
+        let prices = Priced::Measured(crate::PlanPrices::new(
+            costs,
+            figures,
+            Box::new(move |definition, banked| {
+                let lp = crate::assessment::launch_prices(definition, &banked.held_whole(definition)?, banked, &steps)?;
+                Ok(Box::new(move |rows, depth| {
+                    let forms = lp.launch(rows, depth)?;
+                    let resident = 10e-3 + f64::from(rows) * 100e-6 + f64::from(depth) * 10e-9;
+                    Ok(magnitude_cost_model::FormSeconds {
+                        resident,
+                        streamed: resident + forms.streamed - forms.resident,
+                    })
+                }))
+            }),
+        ));
+
+        let large_cap = super::MemoryBudget::of_stable(draft.device()).unwrap().capacity();
+        let BankCeiling { whole, ceiling: whole_max, .. } = draft
+            .bank_ceiling(&def, HeldBound::room(large_cap), Some(&prices))
+            .unwrap()
+            .unwrap();
+        let mut whole_with_rates = whole.clone();
+        whole_with_rates.bank_mut().prefill_stage = match &prices {
+            Priced::Measured(p) => p.prefill_stage_rates(),
+            _ => None,
+        };
+        let floor_slots = whole_with_rates.bank().floor();
+        let high_ceiling = 40u64;
+        let low_ceiling = 24u64;
+        assert!(high_ceiling < whole_max && high_ceiling >= 32 && low_ceiling < 32 && low_ceiling > floor_slots);
+
+        let floor_direct = !whole_with_rates.device.backend().graphs_update_in_flight();
+        let floor_high = whole_with_rates
+            .resized_with(
+                floor_slots,
+                high_ceiling,
+                PassLaunches::FLOOR,
+                floor_direct,
+                1,
+                false,
+                false,
+                &def,
+            )
+            .unwrap();
+        let floor_low = whole_with_rates
+            .resized_with(
+                floor_slots,
+                low_ceiling,
+                PassLaunches::FLOOR,
+                floor_direct,
+                1,
+                false,
+                false,
+                &def,
+            )
+            .unwrap();
+        let stage_bytes = floor_high.bank().vram_stage_bytes().unwrap();
+        assert!(stage_bytes > 0, "setup: ceiling={high_ceiling} >= 32 must admit vram_stage");
+        assert_eq!(
+            floor_low.bank().vram_stage_bytes().unwrap(),
+            0,
+            "setup: ceiling={low_ceiling} < 32 must omit vram_stage"
+        );
+
+        // Compute a room where weight-only `bank_ceiling` admits `>= 32` slots
+        // (strictly below `max_slots`, so `dropped_homes == false`) while
+        // `tighten_reachable_ceiling` lowers `effective_ceiling` below `32`
+        // (dropping `vram_stage` from `stage_bytes` to `0`).
+        let probe_budget = super::MemoryBudget::fixed(large_cap, Some(64 << 30));
+        let floor_high_struct =
+            crate::assessment::StructuralCharge::of_for_budget(&def, &floor_high, &probe_budget).unwrap();
+        let floor_high_charge = floor_high_struct.charge(&def, &floor_high).unwrap();
+        let topology = draft.device().topology();
+        let executor = draft.device().executor();
+        let floor_min_steady = floor_high_charge
+            .min_reachable_bank_steady_bytes(0, topology, executor)
+            .unwrap();
+        let reserved = |s: u64| whole_with_rates.bank().resident_charge(s).unwrap();
+        let target_slots = 26u64;
+        assert!(target_slots < 32 && target_slots > floor_slots);
+        let room = floor_min_steady + reserved(target_slots) - reserved(floor_slots);
+
+        // Verify the exact precondition of PR #671:
+        // weight-only `bank_ceiling` produces `32 <= initial_ceiling < max_slots`,
+        // while `room` can only hold `< 32` reachable steady slots.
+        let initial = draft
+            .bank_ceiling(&def, HeldBound::room(room), Some(&prices))
+            .unwrap()
+            .unwrap();
+        assert!(
+            initial.ceiling >= 32 && initial.ceiling < whole_max,
+            "setup: weight-only ceiling ({}) must lie in [32, max_slots={whole_max})",
+            initial.ceiling
+        );
+
+        // Direct unit assertions on `StructuralCharge::charge` and `at_pass`:
+        // calling them on a `ceiling < 32` draft from a `ceiling >= 32`
+        // structure must match fresh `of_for_budget` bit-for-bit (0 B drift,
+        // NOT stale `+stage_bytes`).
+        let tight_budget = super::MemoryBudget::fixed(room, Some(64 << 30));
+        let high_struct =
+            crate::assessment::StructuralCharge::of_for_budget(&def, &floor_high, &tight_budget).unwrap();
+        let reused_floor_low = high_struct.charge(&def, &floor_low).unwrap();
+        let fresh_floor_low = crate::assessment::StructuralCharge::of_for_budget(&def, &floor_low, &tight_budget)
+            .unwrap()
+            .charge(&def, &floor_low)
+            .unwrap();
+        assert_eq!(
+            reused_floor_low.store_demands(topology, executor).unwrap().allocation_bytes(),
+            fresh_floor_low.store_demands(topology, executor).unwrap().allocation_bytes(),
+            "StructuralCharge::charge must recompute when ceiling drops vram_stage"
+        );
+        assert_eq!(
+            reused_floor_low.weight_demand, fresh_floor_low.weight_demand,
+            "StructuralCharge::charge must drop vram_stage weight_demand when ceiling < 32"
+        );
+
+        let pass8_low = whole_with_rates
+            .resized_with(
+                floor_slots,
+                low_ceiling,
+                PassLaunches::new(std::num::NonZeroUsize::new(8).unwrap()),
+                true,
+                1,
+                false,
+                false,
+                &def,
+            )
+            .unwrap();
+        let via_at_pass = high_struct
+            .at_pass(&def, &pass8_low)
+            .unwrap()
+            .charge(&def, &pass8_low)
+            .unwrap();
+        let via_of_for_budget =
+            crate::assessment::StructuralCharge::of_for_budget(&def, &pass8_low, &tight_budget)
+                .unwrap()
+                .charge(&def, &pass8_low)
+                .unwrap();
+        assert_eq!(
+            via_at_pass.store_demands(topology, executor).unwrap().allocation_bytes(),
+            via_of_for_budget.store_demands(topology, executor).unwrap().allocation_bytes(),
+            "StructuralCharge::at_pass must match of_for_budget bit-for-bit across vram_stage ceiling transition"
+        );
+        assert_eq!(via_at_pass.weight_demand, via_of_for_budget.weight_demand);
+        assert_eq!(via_at_pass.idle_class_demand, via_of_for_budget.idle_class_demand);
+
+        // End-to-end `with_held_experts` -> `settle_bank` -> `settle_bank_at`:
+        // previously panicked at `assert_eq!(mandatory_bytes, priced)` by
+        // `stage_bytes` for `PassLaunches(8)` / `PassLaunches(16)`.
+        let (settled, ()) = draft
+            .with_held_experts(&def, HeldBound::room(room), &prices, &tight_budget, |_, _| {
+                Ok::<_, PlanError>(Ok(()))
+            })
+            .unwrap()
+            .unwrap_or_else(|no| panic!("ceiling crossing 32 must settle without pricing panic: {no:?}"));
+        let settled_bank = settled.draft().load().expert_bank().expect("banked plan");
+        assert!(
+            settled_bank.ceiling < 32,
+            "tightened ceiling ({}) must cross below 32",
+            settled_bank.ceiling
+        );
+        assert_eq!(
+            settled_bank.vram_stage_bytes().unwrap(),
+            0,
+            "tightened bank below 32 slots must have 0 B vram_stage"
+        );
+        assert!(
+            settled_bank.pass > PassLaunches::FLOOR,
+            "settlement must exercise multi-launch pass ladder (got {:?})",
+            settled_bank.pass
+        );
+
+        // Verify `HeldCharges` never collides across `vram_stage_bytes` or
+        // `may_hold_homes` changes when reusing one cache instance.
+        let mut held = HeldCharges::<AssessmentMemoryCharge>::default();
+        let c_high = held.charge(&def, &floor_high, &tight_budget).unwrap();
+        let c_low = held.charge(&def, &floor_low, &tight_budget).unwrap();
+        assert_eq!(
+            c_low.store_demands(topology, executor).unwrap().allocation_bytes(),
+            fresh_floor_low.store_demands(topology, executor).unwrap().allocation_bytes(),
+            "HeldCharges must not reuse cached vram_stage bytes when ceiling crosses 32"
+        );
+        assert!(
+            c_high.store_demands(topology, executor).unwrap().allocation_bytes()
+                >= c_low.store_demands(topology, executor).unwrap().allocation_bytes() + stage_bytes
+        );
+
+        let floor_whole_cap = whole_with_rates
+            .resized(floor_slots, whole_max, PassLaunches::FLOOR)
+            .unwrap();
+        assert!(floor_whole_cap.bank().may_hold_homes() && !floor_high.bank().may_hold_homes());
+        let mut homes_held = HeldCharges::<AssessmentMemoryCharge>::default();
+        let _ = homes_held.charge(&def, &floor_whole_cap, &probe_budget).unwrap();
+        let cached_non_home = homes_held.charge(&def, &floor_high, &probe_budget).unwrap();
+        let fresh_non_home =
+            crate::assessment::StructuralCharge::of_for_budget(&def, &floor_high, &probe_budget)
+                .unwrap()
+                .charge(&def, &floor_high)
+                .unwrap();
+        assert_eq!(
+            cached_non_home.store_demands(topology, executor).unwrap().allocation_bytes(),
+            fresh_non_home.store_demands(topology, executor).unwrap().allocation_bytes(),
+            "HeldCharges must not collide when may_hold_homes flips from true to false"
+        );
+    }
+
+    /// Verify `StructuralCharge::at_pass` matches `StructuralCharge::of_for_budget`
+    /// bit-for-bit on a drafted CUDA model with a routed MTP head when stepping
+    /// `pass_chunk_div` from `1` to `2` / `4` (exercising drafter graph
+    /// re-certification in `AssessmentGraphResourceBounds::derive_reusing_non_target_with_cache`).
+    #[test]
+    fn at_pass_matches_of_for_budget_for_routed_mtp_head_with_pass_chunk_div() {
+        use crate::planning::fixtures::{
+            LIMITS, expert_stacks, qwen4exp_fixture_definition_of, relaid_manifest,
+            stored_table_manifest, with_mtp_head,
+        };
+
+        let (_, _, device) = recorded(
+            seismic::fixtures::recorded::rtx3090(),
+            BackendName::Cuda,
+            64 << 30,
+            RTX3090_CUDA_GRAPHS,
+        );
+        let mut def = with_mtp_head(qwen4exp_fixture_definition_of(3, 64));
+        // Give the MTP head block its own untied routed FFN operator so its
+        // `native_head` graph runs `routed_experts` under `load.pass_chunk_div()`.
+        let mut head_routed = def.decoder.blocks[0].sublayers[1].op.clone();
+        if let magnitude_family_contracts::Operator::RoutedFfn(routed) = &mut head_routed {
+            routed.router.weight.name = format!("head_{}", routed.router.weight.name);
+            if let magnitude_family_contracts::FeedForwardUp::Gated { gate, up, .. } = &mut routed.expert_up {
+                gate.name = format!("head_{}", gate.name);
+                up.name = format!("head_{}", up.name);
+            }
+            routed.expert_down.name = format!("head_{}", routed.expert_down.name);
+            if let Some(shared) = &mut routed.shared {
+                if let magnitude_family_contracts::FeedForwardUp::Gated { gate, up, .. } = &mut shared.up {
+                    gate.name = format!("head_{}", gate.name);
+                    up.name = format!("head_{}", up.name);
+                }
+                shared.down.name = format!("head_{}", shared.down.name);
+                if let magnitude_family_contracts::SharedExpertGate::Sigmoid(w) = &mut shared.gate {
+                    w.name = format!("head_{}", w.name);
+                }
+            }
+        }
+        def.head.as_mut().unwrap().blocks[0].blocks[0].sublayers[1].op = head_routed;
+        def.decoder.context_limit = 32_768;
+        let mut stacks: Vec<String> = expert_stacks(&def).into_iter().flatten().collect();
+        let head_stacks: Vec<String> = expert_stacks(&def)[0]
+            .iter()
+            .map(|name| format!("head_{name}"))
+            .collect();
+        stacks.extend(head_stacks);
+        let manifest = relaid_manifest(
+            stored_table_manifest(&def),
+            &stacks,
+            magnitude_artifacts::gguf::Encoding::Q4_0,
+            18,
+        );
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &def,
+            ComponentSelection { head: true, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Mtp {
+                greedy_proposals: 3,
+                sampled_proposals: 3,
+                widths: crate::DraftWidths::Adaptive,
+            },
+            KvCodec::Dense,
+            LIMITS,
+        )
+        .unwrap();
+
+        let prices = synthetic();
+        let cap = super::MemoryBudget::of_stable(draft.device()).unwrap().capacity();
+        let budget = super::MemoryBudget::fixed(cap, Some(64 << 30));
+        let BankCeiling { whole, ceiling, .. } = draft
+            .bank_ceiling(&def, HeldBound::room(cap), Some(&prices))
+            .unwrap()
+            .unwrap();
+        assert!(
+            whole.programs().head().is_some_and(|h| h.has_bank()),
+            "setup: MTP head must hold a banked routed layer"
+        );
+        let floor_slots = whole.bank().floor();
+        let floor_cd1 = whole.resized(floor_slots, ceiling, PassLaunches::FLOOR).unwrap();
+        let base_structure =
+            crate::assessment::StructuralCharge::of_for_budget(&def, &floor_cd1, &budget).unwrap();
+        let topology = draft.device().topology();
+        let executor = draft.device().executor();
+
+        for chunk_div in [2u64, 4u64] {
+            let candidate = whole
+                .resized_with(
+                    floor_slots,
+                    ceiling,
+                    PassLaunches::new(std::num::NonZeroUsize::new(8).unwrap()),
+                    true,
+                    chunk_div,
+                    false,
+                    false,
+                    &def,
+                )
+                .unwrap();
+            let via_at_pass = base_structure
+                .at_pass(&def, &candidate)
+                .unwrap()
+                .charge(&def, &candidate)
+                .unwrap();
+            let via_of_for_budget =
+                crate::assessment::StructuralCharge::of_for_budget(&def, &candidate, &budget)
+                    .unwrap()
+                    .charge(&def, &candidate)
+                    .unwrap();
+            assert_eq!(
+                via_at_pass.store_demands(topology, executor).unwrap().allocation_bytes(),
+                via_of_for_budget.store_demands(topology, executor).unwrap().allocation_bytes(),
+                "at_pass and of_for_budget must agree bit-for-bit at pass_chunk_div={chunk_div}"
+            );
+            assert_eq!(via_at_pass.weight_demand, via_of_for_budget.weight_demand);
+            assert_eq!(via_at_pass.idle_class_demand, via_of_for_budget.idle_class_demand);
+            assert_eq!(via_at_pass.bounds, via_of_for_budget.bounds);
+        }
     }
 
     /// Issue #355 regression: a Qwen3.5-4B-shaped model (`V = 248_320`, `D = 2560`)
@@ -9861,7 +10382,11 @@ mod tests {
 
         let capacity = super::MemoryBudget::of_stable(draft.device()).unwrap().capacity();
         let bound = HeldBound::of(None, capacity);
-        let BankCeiling { whole, ceiling, places } = draft.bank_ceiling(&definition, bound, Some(&pcie_prices)).unwrap().unwrap();
+        let BankCeiling { mut whole, ceiling, places } = draft.bank_ceiling(&definition, bound, Some(&pcie_prices)).unwrap().unwrap();
+        whole.bank_mut().prefill_stage = match &pcie_prices {
+            Priced::Measured(p) => p.prefill_stage_rates(),
+            _ => None,
+        };
         assert!(places.get() >= 16, "32K context must allow at least pass=16 in ladder");
         assert_eq!(whole.bank().decode_rows(), 1, "Plain load must have decode_rows=1");
         assert_eq!(whole.bank().conveyor_records(), 8, "Plain decode_rows=1 baseline conveyor is 8");
@@ -10834,11 +11359,15 @@ mod tests {
                 experts,
                 selected: 2,
                 intermediate: features,
+                routed_input: None,
                 router: Router {
                     weight: descriptor(&name("ffn_gate_inp"), &[experts, hidden]),
                     input: RouterInput::Operator,
                     score: ScoreFunction::Softmax,
-                    selection: ExpertSelection::TopK { bias: None },
+                    selection: ExpertSelection::TopK {
+                        bias: None,
+                        bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+                    },
                     media_bias: None,
                     normalization: RouteNormalization::Sum,
                     scale: 1.0,
@@ -10951,11 +11480,15 @@ mod tests {
                 experts,
                 selected: 2,
                 intermediate: features,
+                routed_input: None,
                 router: Router {
                     weight: descriptor(&name("ffn_gate_inp"), &[experts, hidden]),
                     input: RouterInput::Operator,
                     score: ScoreFunction::Softmax,
-                    selection: ExpertSelection::TopK { bias: None },
+                    selection: ExpertSelection::TopK {
+                        bias: None,
+                        bias_space: magnitude_family_contracts::RouterBiasSpace::Score,
+                    },
                     media_bias: None,
                     normalization: RouteNormalization::Sum,
                     scale: 1.0,
@@ -11050,5 +11583,212 @@ mod tests {
             }
             Placed::Short(_) => {}
         }
+    }
+
+    /// Regression for Finding B (M5 Pro 48 GB `qwen3.8` `FloorShort { over: 1.83 GB }`):
+    /// when a streamable MoE misses elastic `WholeForm::Bank` and inelastic
+    /// `WholeForm::Resident` (`dev_bank_cache == 0`) only has ~300 MiB margin
+    /// below `whole_budget`, `placed()` MUST reject inelastic `WholeForm::Resident`
+    /// and fall back to elastic `PlanForm::Streamed` (holding nearly all experts
+    /// with full `FloorShort` immunity), while models with ample headroom
+    /// exceeding the inelastic cushion still admit `Whole` cleanly.
+    #[test]
+    fn streamable_moe_requires_inelastic_cushion_for_whole_resident_fallback() {
+        use crate::planning::fixtures::{
+            LIMITS, RoutedShape, mixed_quant_moe_fixture_manifest, routed_fixture_definition,
+        };
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        let (topology, _, device) = recorded(
+            seismic::fixtures::recorded::m4_pro(),
+            BackendName::Metal,
+            0,
+            seismic::GraphCost::None,
+        );
+        // Large mixed-quant MoE shaped like Qwen3.8 on a 48 GB unified Mac
+        // (~42 GB weights: 32 layers, 512 experts) where the expert bank
+        // carries hundreds of MiB of pool-block, record-table, and directory
+        // overhead above `WholeForm::Resident`.
+        let mut definition = routed_fixture_definition(RoutedShape {
+            layers: 32,
+            experts: 512,
+            selected: 8,
+            hidden: 2048,
+            intermediate: 512,
+        });
+        // Real Qwen3.8-scale vocabulary (`151,936`) so `embedding`/`output`
+        // dominate `target_upload_peak_bytes` in both `WholeForm::Bank` and
+        // `WholeForm::Resident`, exposing the bank's slab/record-table overhead.
+        definition.decoder.vocabulary = 151_936;
+        definition.decoder.entry.embedding.shape[0] = 151_936;
+        definition.decoder.exit.output.shape[0] = 151_936;
+        definition.decoder.context_limit = 8192;
+        let manifest = mixed_quant_moe_fixture_manifest(&definition);
+        let mut limits = LIMITS;
+        limits.max_prefill_rows = limits.max_launch_rows;
+        let draft = ExecutionPlanner::prepare(
+            &device,
+            &manifest,
+            &definition,
+            ComponentSelection { head: false, vision: false },
+            ExecutionPath::Native,
+            PlannedMethod::Plain,
+            KvCodec::Dense,
+            limits,
+        )
+        .unwrap();
+
+        // Measure exact `WholeForm::Resident` vs `WholeForm::Bank` unified
+        // demand at both full `max_prefill_rows` (512) and the exact
+        // `WHOLE_PREFILL_ROWS_FLOOR` (256) step-down that `placed()` tries
+        // before giving up on Whole placement, so the tight budget genuinely
+        // misses elastic `WholeForm::Bank` at both 512 and 256 rows while
+        // sitting above inelastic `WholeForm::Resident` at both 512 and 256 rows.
+        let resident = draft.held_whole_at(&definition, 1).unwrap();
+        let resident_charge = resident.memory_charge(&definition).unwrap();
+        let resident_total = resident_charge
+            .resident_store_demands(&topology, resident.device().executor(), true)
+            .unwrap()
+            .allocation_bytes();
+
+        let ceiling = draft
+            .bank_ceiling(
+                &definition,
+                HeldBound::of(None, 48 * GIB),
+                Some(&synthetic()),
+            )
+            .unwrap()
+            .expect("streamable MoE has bank ceiling");
+        let whole_bank = ceiling
+            .whole
+            .resized(
+                ceiling.whole.bank().max_slots(),
+                ceiling.whole.bank().max_slots(),
+                PassLaunches::FLOOR,
+            )
+            .unwrap();
+        let whole_bank_total = whole_bank
+            .memory_charge(&definition)
+            .unwrap()
+            .store_demands(&topology, whole_bank.device().executor())
+            .unwrap()
+            .allocation_bytes();
+
+        let min_draft = draft.with_prefill_rows_cap(256);
+        let min_resident = min_draft.held_whole_at(&definition, 1).unwrap();
+        let min_resident_charge = min_resident.memory_charge(&definition).unwrap();
+        let min_resident_total = min_resident_charge
+            .resident_store_demands(&topology, min_resident.device().executor(), true)
+            .unwrap()
+            .allocation_bytes();
+        let stepped_places =
+            prompt_places_at(min_draft.policy().limits(), definition.decoder.context_limit).max(1);
+        let stepped_whole_bank = ceiling
+            .whole
+            .with_prefill_rows_cap(256)
+            .with_chain(stepped_places)
+            .unwrap()
+            .resized(
+                ceiling.whole.bank().max_slots(),
+                ceiling.whole.bank().max_slots(),
+                PassLaunches::FLOOR,
+            )
+            .unwrap();
+        let stepped_whole_bank_total = stepped_whole_bank
+            .memory_charge(&definition)
+            .unwrap()
+            .store_demands(&topology, stepped_whole_bank.device().executor())
+            .unwrap()
+            .allocation_bytes();
+        let min_whole_bank_total = whole_bank_total.min(stepped_whole_bank_total);
+
+        assert!(
+            min_whole_bank_total > resident_total && resident_total >= min_resident_total,
+            "fixture must model WholeForm::Bank@floor ({min_whole_bank_total}) > WholeForm::Resident@512 ({resident_total}) >= WholeForm::Resident@256 ({min_resident_total})"
+        );
+
+        // 1. Model M5 Pro 48 GB `qwen3.8`: `whole_budget` sits below
+        //    `WholeForm::Bank` (even after `WHOLE_PREFILL_ROWS_FLOOR = 256`
+        //    step-down) while sitting above inelastic `WholeForm::Resident`
+        //    with only ~100 MiB margin (far less than the ~2 GiB cushion).
+        let tight_avail = resident_total + (min_whole_bank_total - resident_total) / 2;
+        let tight_margin = tight_avail - min_resident_total;
+        assert!(
+            tight_avail > resident_total && tight_avail < min_whole_bank_total,
+            "tight_avail={tight_avail} must sit between resident@512={resident_total} and bank_min={min_whole_bank_total}"
+        );
+        let mut tight_budget = super::MemoryBudget::fixed(48 * GIB, None)
+            .with_unified_host_ram(48 * GIB);
+        tight_budget.device.available = tight_avail;
+        tight_budget.unified_host_ram.as_mut().unwrap().available = tight_avail;
+        assert!(
+            tight_budget.streamable_resident_cushion_bytes() > tight_margin,
+            "48 GiB store cushion ({}) must exceed tight margin ({tight_margin})",
+            tight_budget.streamable_resident_cushion_bytes(),
+        );
+        assert!(
+            tight_budget
+                .for_streamable_resident()
+                .fit_whole_resident(&min_resident, &min_resident_charge, 1)
+                .unwrap()
+                .short
+                .is_some(),
+            "inelastic WholeForm::Resident with only {tight_margin} B margin must be rejected"
+        );
+
+        let placed = draft
+            .clone()
+            .placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &tight_budget)
+            .unwrap();
+        let Placed::Short(unplaced) = placed else {
+            let Placed::Whole(whole) = placed else {
+                unreachable!();
+            };
+            panic!(
+                "tight 48 GiB Metal budget (avail={tight_avail}, resident@512={resident_total}, resident@256={min_resident_total}, bank@512={whole_bank_total}, bank@256={stepped_whole_bank_total}, margin={tight_margin}) must reject inelastic WholeForm::Resident and select Streamed, got Whole(bank={}, prefill_rows={})",
+                whole.draft().load().expert_bank().is_some(),
+                whole.draft().policy().limits().max_prefill_rows,
+            );
+        };
+        let streamed = unplaced
+            .streamed(&definition, &synthetic(), &tight_budget)
+            .expect("streamed fallback must settle cleanly");
+        let bank = streamed
+            .draft()
+            .load()
+            .expert_bank()
+            .expect("streamed fallback must hold an elastic expert bank");
+        assert!(
+            bank.slots < bank.max_slots(),
+            "streamed fallback must be elastic ({} < {} slots)",
+            bank.slots,
+            bank.max_slots(),
+        );
+
+        // 2. When headroom genuinely exceeds `WholeForm::Resident + cushion`
+        //    (e.g. a 25 GB model on 48 GB), both `for_streamable_resident` and
+        //    `placed()` admit `Whole` cleanly.
+        let cushion = tight_budget.streamable_resident_cushion_bytes();
+        let mut roomy_budget = super::MemoryBudget::fixed(48 * GIB, None)
+            .with_unified_host_ram(48 * GIB);
+        roomy_budget.device.available = resident_total + cushion + 128 * MIB;
+        assert!(
+            roomy_budget
+                .for_streamable_resident()
+                .fit_whole_resident(&resident, &resident_charge, 1)
+                .unwrap()
+                .short
+                .is_none(),
+            "ample headroom beyond resident + cushion ({resident_total} + {cushion}) must fit WholeForm::Resident"
+        );
+        let roomy_placed = draft
+            .placed::<AssessmentMemoryCharge>(&definition, None, &synthetic(), &roomy_budget)
+            .unwrap();
+        assert!(
+            matches!(roomy_placed, Placed::Whole(_)),
+            "ample headroom beyond resident + cushion ({resident_total} + {cushion}) must still admit Whole cleanly",
+        );
     }
 }

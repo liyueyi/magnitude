@@ -365,7 +365,7 @@ impl CheckedBankEntries {
         ];
         let general = |binding: crate::GeneralRoutedBinding| CheckedRoute::General {
             select: [
-                ("NW", binding.norm),
+                ("NW", binding.shortcut_norm.unwrap_or(binding.norm)),
                 ("RNW", binding.router_norm),
                 ("RW", binding.router),
                 ("A", binding.activation),
@@ -644,6 +644,21 @@ impl<'p, 'a, G: GraphDraft + 'a> LayerBank<'p, 'a, G> {
     /// Whether the layer's experts are its bank's.
     pub(crate) fn banked(&self) -> bool {
         !matches!(self, Self::Held)
+    }
+
+    /// Reborrow this layer bank for a pre-mixer stage that precedes the main
+    /// feed-forward call on the same block.
+    pub(crate) fn reborrow(&mut self) -> LayerBank<'_, 'a, G> {
+        match self {
+            Self::Held => LayerBank::Held,
+            Self::Home => LayerBank::Home,
+            Self::Streamed(bank) => LayerBank::Streamed(BankGraph {
+                entries: bank.entries,
+                ports: &mut *bank.ports,
+                parks: &mut *bank.parks,
+                unified: bank.unified.as_deref_mut(),
+            }),
+        }
     }
 }
 

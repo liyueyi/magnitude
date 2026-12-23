@@ -54,7 +54,7 @@ use crate::operators::{
         ResidualCarry, SinkhornExit, StreamsGeometry,
         graph::{
             SiteEntry, StreamsEntries, collapse as stream_collapse, join as stream_join, mix_site,
-            sinkhorn_site,
+            sinkhorn_site, static_read, static_site, static_site_dual,
         },
     },
 };
@@ -418,17 +418,20 @@ fn shard_operator(
                 let new_nk = rec.key_heads.len();
                 let new_nv = rec.value_heads.len();
                 let w = delta.width;
-                let new_channels = (2 * new_nk + new_nv) * w;
+                let dv = delta.value_width();
+                let p = delta.householder_steps;
+                let new_channels = (1 + p) * new_nk * w + p * new_nv * dv;
                 delta.key_heads = new_nk;
                 delta.value_heads = new_nv;
                 delta.query_key_value.shape[0] = new_channels;
                 delta.convolution.shape[0] = new_channels;
-                delta.beta.shape[0] = new_nv;
+                delta.beta.shape[0] = p * new_nv;
                 match &mut delta.decay {
                     magnitude_family_contracts::RecurrentDecay::PerHead {
                         alpha,
                         time_bias,
                         decay,
+                        ..
                     } => {
                         alpha.shape[0] = new_nv;
                         time_bias.shape[0] = new_nv;
@@ -440,20 +443,25 @@ fn shard_operator(
                         decay,
                         ..
                     } => {
-                        projection.up.shape[0] = new_nv * w;
-                        bias.shape[0] = new_nv * w;
+                        projection.up.shape[0] = new_nv * dv;
+                        bias.shape[0] = new_nv * dv;
                         decay.shape[0] = new_nv;
                     }
                 }
                 match &mut delta.output_gate.projection {
                     magnitude_family_contracts::GateProjection::Full(g) => {
-                        g.shape[0] = new_nv * w;
+                        g.shape[0] = new_nv * dv;
                     }
                     magnitude_family_contracts::GateProjection::LowRank(lr) => {
-                        lr.up.shape[0] = new_nv * w;
+                        lr.up.shape[0] = new_nv * dv;
                     }
                 }
-                delta.output.shape[1] = new_nv * w;
+                if delta.gate_norm_order
+                    == magnitude_family_contracts::GateNormOrder::GateBeforeNorm
+                {
+                    delta.norm.weight.shape[0] = new_nv * dv;
+                }
+                delta.output.shape[1] = new_nv * dv;
             }
         }
         _ => {}
@@ -770,6 +778,7 @@ struct WholeFfnLaunchOutputs {
     output: Tensor,
     sharded: bool,
     join: Option<Tensor>,
+    shared_input: Option<Tensor>,
     pre: Option<Tensor>,
     tap: Option<Tensor>,
 }
@@ -917,6 +926,8 @@ fn materialize_hc_join(
         outputs: Some(outputs),
         streams_in: j.streams_in,
         join_in: j.join_in,
+        shared_input_in: j.shared_input_in,
+        latent: j.latent,
         streams_out: j.streams_out,
     })
 }
@@ -964,6 +975,7 @@ fn materialize_layer_mixer(
             partial_out,
             join_out,
             pre_out,
+            shortcut_out,
             tap_out,
             hc_join,
             post_norm,
@@ -1011,6 +1023,7 @@ fn materialize_layer_mixer(
                 partial_out,
                 join_out,
                 pre_out,
+                shortcut_out,
                 tap_out,
                 hc_join,
                 post_norm,
@@ -1030,6 +1043,7 @@ fn materialize_layer_mixer(
             hidden_out,
             join_out,
             pre_out,
+            shortcut_out,
             tap_out,
             hc_join,
         } => {
@@ -1069,6 +1083,7 @@ fn materialize_layer_mixer(
                 hidden_out,
                 join_out,
                 pre_out,
+                shortcut_out,
                 tap_out,
                 hc_join,
             })
@@ -1129,8 +1144,10 @@ fn materialize_whole_ffn(
         outputs,
         hidden_in: w.hidden_in,
         pre_in: w.pre_in,
+        shortcut_in: w.shortcut_in,
         output: w.output,
         join_out: w.join_out,
+        shared_input_out: w.shared_input_out,
         pre_out: w.pre_out,
         tap_out: w.tap_out,
         hc_join,
@@ -1204,6 +1221,7 @@ fn materialize_grouped_streamed_ffn(
         front,
         front_hidden_in: g.front_hidden_in,
         front_pre_in: g.front_pre_in,
+        front_shortcut_in: g.front_shortcut_in,
         front_crossing: g.front_crossing,
         shared_input_out: g.shared_input_out,
         tap_out: g.tap_out,
@@ -1685,8 +1703,9 @@ fn decoder_has_post_norm(decoder: &Decoder) -> bool {
     })
 }
 
-/// Result of constructing a single HyperConnections sublayer site (LowRank or
-/// Sinkhorn) inside a sharded sublayer graph.
+/// Result of constructing a single HyperConnections sublayer site (`LowRank`,
+/// `Sinkhorn`, or `Static`, optionally fused with a `ShortcutStreamRead` dual
+/// read) inside a sharded sublayer graph.
 struct BuiltShardedHcSite {
     streams_port: NativePort,
     pre_in: Option<NativePort>,
@@ -1694,10 +1713,13 @@ struct BuiltShardedHcSite {
     input_form: InputForm,
     join_values: WorkflowTensor,
     pre_out: Option<WorkflowTensor>,
+    shortcut_tensor: Option<WorkflowTensor>,
 }
 
-/// Build the HyperConnections mix site (`LowRank` or `Sinkhorn`) for sublayer
-/// `sublayer` (`0` = mixer, `1` = FFN) of a sharded sublayer graph.
+/// Build the HyperConnections mix site (`LowRank`, `Sinkhorn`, or `Static`)
+/// for sublayer `sublayer` (`0` = mixer, `1` = FFN) of a sharded sublayer
+/// graph. When `shortcut_scope` is `Some` on a `Static` site, fuses
+/// `ShortcutStreamRead` into a single `stream_read_static (W=1, D=1)` pass.
 #[allow(clippy::too_many_arguments)]
 fn build_sharded_hc_site(
     graph: &mut NativeGraph,
@@ -1708,6 +1730,7 @@ fn build_sharded_hc_site(
     sublayer: u32,
     rows: u64,
     epsilon: f32,
+    shortcut_scope: Option<WeightScope>,
     weights: &mut Vec<(WeightPort, NativePort)>,
     consts: &mut Vec<GraphConstant>,
 ) -> Result<BuiltShardedHcSite, String> {
@@ -1755,6 +1778,7 @@ fn build_sharded_hc_site(
                 input_form: InputForm::read(true),
                 join_values,
                 pre_out: None,
+                shortcut_tensor: None,
             })
         }
         SiteEntry::Sinkhorn(site_entry) => {
@@ -1786,7 +1810,59 @@ fn build_sharded_hc_site(
                 input_form: InputForm::read(false),
                 join_values: site.join,
                 pre_out: site.pre,
+                shortcut_tensor: None,
             })
+        }
+        SiteEntry::Static(site_entry) => {
+            if let Some(sec_scope) = shortcut_scope {
+                let static_entries = entries
+                    .static_mix()
+                    .ok_or("shortcut static dual read requires Static streams entries")?;
+                let dual = static_site_dual(
+                    graph,
+                    static_entries.read_dual,
+                    planned,
+                    scope,
+                    sec_scope,
+                    WeightKind::ShortcutStreamRead,
+                    geom.numbers(),
+                    streams_port.tensor(),
+                    rows,
+                    weights,
+                )
+                .map_err(|e| format!("static_site_dual: {e}"))?;
+                Ok(BuiltShardedHcSite {
+                    streams_port,
+                    pre_in,
+                    input_tensor: dual.input,
+                    input_form: InputForm::read(false),
+                    join_values: dual.join,
+                    pre_out: None,
+                    shortcut_tensor: Some(dual.secondary),
+                })
+            } else {
+                let site = static_site(
+                    graph,
+                    site_entry,
+                    planned,
+                    scope,
+                    geom.numbers(),
+                    streams_port.tensor(),
+                    rows,
+                    weights,
+                    consts,
+                )
+                .map_err(|e| format!("static_site: {e}"))?;
+                Ok(BuiltShardedHcSite {
+                    streams_port,
+                    pre_in,
+                    input_tensor: site.input,
+                    input_form: InputForm::read(false),
+                    join_values: site.join,
+                    pre_out: None,
+                    shortcut_tensor: None,
+                })
+            }
         }
     }
 }
@@ -1886,20 +1962,36 @@ fn bind_attention_planes(
             block: block_index as u32,
             part: 0,
         };
-        let mut win_planes = adv_bindings
-            .history
-            .iter()
-            .filter(|pl| pl.layer == idx_layer && pl.domain == idx.window_domain);
-        let win_keys = win_planes
-            .next()
-            .ok_or_else(|| format!("rank {r_idx} layer {layer_idx} missing indexer window_keys"))?;
-        let win_coords = win_planes.next().ok_or_else(|| {
-            format!("rank {r_idx} layer {layer_idx} missing indexer window_coordinates")
-        })?;
-        if win_planes.next().is_some() {
-            return Err(format!(
-                "rank {r_idx} layer {layer_idx} excess indexer window planes"
-            ));
+        match (&idx.ports.window, idx.window_domain) {
+            (Some(win_ports), Some(win_dom)) => {
+                let mut win_planes = adv_bindings
+                    .history
+                    .iter()
+                    .filter(|pl| pl.layer == idx_layer && pl.domain == win_dom);
+                let win_keys = win_planes.next().ok_or_else(|| {
+                    format!("rank {r_idx} layer {layer_idx} missing indexer window_keys")
+                })?;
+                let win_coords = win_planes.next().ok_or_else(|| {
+                    format!("rank {r_idx} layer {layer_idx} missing indexer window_coordinates")
+                })?;
+                if win_planes.next().is_some() {
+                    return Err(format!(
+                        "rank {r_idx} layer {layer_idx} excess indexer window planes"
+                    ));
+                }
+                bindings
+                    .set(charges, &win_ports.keys, &win_keys.buffer)
+                    .map_err(|e| format!("bind indexer window_keys: {e}"))?;
+                bindings
+                    .set(charges, &win_ports.coordinates, &win_coords.buffer)
+                    .map_err(|e| format!("bind indexer window_coordinates: {e}"))?;
+            }
+            (None, None) => {}
+            _ => {
+                return Err(format!(
+                    "rank {r_idx} layer {layer_idx}: indexer window ports disagree with domain"
+                ));
+            }
         }
         let mut blk_planes = adv_bindings
             .history
@@ -1914,16 +2006,32 @@ fn bind_attention_planes(
             ));
         }
         bindings
-            .set(charges, &idx.ports.window_keys, &win_keys.buffer)
-            .map_err(|e| format!("bind indexer window_keys: {e}"))?;
-        bindings
-            .set(charges, &idx.ports.window_coordinates, &win_coords.buffer)
-            .map_err(|e| format!("bind indexer window_coordinates: {e}"))?;
-        bindings
             .set(charges, &idx.ports.block_keys, &blk_keys.buffer)
             .map_err(|e| format!("bind indexer block_keys: {e}"))?;
     }
     Ok(())
+}
+
+/// Dedicated AllReduce target for a latent-normed EP routed FFN (`[M, width] f32`):
+/// couples the reduced width and destination buffer so half-populated states
+/// have no representation.
+struct LatentReduction {
+    width: u64,
+    reduced_buf: Tensor,
+}
+
+impl LatentReduction {
+    fn elem_count(&self, rows: u64) -> usize {
+        (rows as usize) * (self.width as usize)
+    }
+
+    fn dst_ptr(&self) -> u64 {
+        self.reduced_buf.device_address()
+    }
+
+    fn dst_tensor(&self) -> &Tensor {
+        &self.reduced_buf
+    }
 }
 
 struct ShardedHcJoinGraph<S = NativeGraphSlot> {
@@ -1932,11 +2040,69 @@ struct ShardedHcJoinGraph<S = NativeGraphSlot> {
     slot: S,
     outputs: Option<NativeGraphOutputs>,
     streams_in: NativePort,
-    join_in: NativePort,
+    join_in: Option<NativePort>,
+    shared_input_in: Option<NativePort>,
+    latent: Option<LatentReduction>,
     streams_out: WorkflowTensor,
 }
 
+impl<S> ShardedHcJoinGraph<S> {
+    fn latent(&self) -> Option<&LatentReduction> {
+        self.latent.as_ref()
+    }
+
+    fn reduce_elem_count(&self, rows: u64, default: usize) -> usize {
+        self.latent.as_ref().map_or(default, |l| l.elem_count(rows))
+    }
+
+    fn reduce_dst_ptr(&self, hc_red_ptr: Option<u64>) -> u64 {
+        self.latent
+            .as_ref()
+            .map(LatentReduction::dst_ptr)
+            .or(hc_red_ptr)
+            .expect("reduced_buf")
+    }
+}
+
 impl ShardedHcJoinGraph {
+
+    #[allow(clippy::too_many_arguments)]
+    fn queue_join(
+        &mut self,
+        charges: &Charges,
+        streams: &Tensor,
+        join_t: Option<&Tensor>,
+        shared_input_t: Option<&Tensor>,
+        seq: &mut NativeGraphSequence,
+        label: &str,
+    ) -> Result<Tensor, String> {
+        let mut b = self.bound.bindings();
+        b.set(charges, &self.streams_in, streams)
+            .map_err(|e| format!("bind {label} streams: {e}"))?;
+        if let Some(j_port) = &self.join_in {
+            let jt = join_t.ok_or_else(|| format!("missing {label} join tensor"))?;
+            b.set(charges, j_port, jt)
+                .map_err(|e| format!("bind {label} values: {e}"))?;
+        }
+        if let Some(s_port) = &self.shared_input_in {
+            let st = shared_input_t.ok_or_else(|| format!("missing {label} shared input tensor"))?;
+            b.set(charges, s_port, st)
+                .map_err(|e| format!("bind {label} shared input: {e}"))?;
+        }
+        let os = self.outputs.take().expect("hc_join outputs");
+        let out = self
+            .slot
+            .attach(b, os)
+            .map_err(|e| format!("attach {label}: {e}"))?
+            .queue(seq)
+            .map_err(|e| format!("queue {label}: {e}"))?;
+        let next_res = out
+            .exported(&self.streams_out)
+            .ok_or_else(|| format!("{label} did not export streams"))?;
+        self.outputs = Some(out);
+        Ok(next_res)
+    }
+
     fn recycle(&mut self) -> Result<(), String> {
         recycle_outputs(&mut self.outputs, &self.plan)
     }
@@ -2185,16 +2351,14 @@ impl ShardedBarRowClass {
 /// Dynamic plane binding metadata for a source-0 QSA (`PooledSelectionAttention`)
 /// attention layer's indexer history domains (Window pending keys + Block unit keys).
 struct IndexerPlaneBinding {
-    window_domain: magnitude_state::HistoryDomainId,
+    window_domain: Option<magnitude_state::HistoryDomainId>,
     block_domain: magnitude_state::HistoryDomainId,
     ports: IndexerStatePorts,
 }
 
 struct ShardedIndexerControlPorts {
-    window_domain: usize,
+    window: Option<(usize, NativePort, NativePort)>,
     block_domain: usize,
-    window_visible: NativePort,
-    window_destinations: NativePort,
     block_destinations: NativePort,
     block_visible: Option<NativePort>,
     complete: Option<NativePort>,
@@ -2282,20 +2446,22 @@ fn bind_attention_controls(
             .map_err(|e| format!("bind attn fresh: {e}"))?;
     }
     if let Some(idx) = &ports.indexer {
-        let win = controls
-            .domain_controls
-            .get(idx.window_domain)
-            .ok_or_else(|| format!("indexer window domain {} out of bounds", idx.window_domain))?;
+        if let Some((win_dom, win_vis, win_dest)) = &idx.window {
+            let win = controls
+                .domain_controls
+                .get(*win_dom)
+                .ok_or_else(|| format!("indexer window domain {win_dom} out of bounds"))?;
+            bindings
+                .set(charges, win_vis, &win.visible_buf)
+                .map_err(|e| format!("bind indexer window visible: {e}"))?;
+            bindings
+                .set(charges, win_dest, &win.dests_buf)
+                .map_err(|e| format!("bind indexer window destinations: {e}"))?;
+        }
         let blk = controls
             .domain_controls
             .get(idx.block_domain)
             .ok_or_else(|| format!("indexer block domain {} out of bounds", idx.block_domain))?;
-        bindings
-            .set(charges, &idx.window_visible, &win.visible_buf)
-            .map_err(|e| format!("bind indexer window visible: {e}"))?;
-        bindings
-            .set(charges, &idx.window_destinations, &win.dests_buf)
-            .map_err(|e| format!("bind indexer window destinations: {e}"))?;
         bindings
             .set(charges, &idx.block_destinations, &blk.dests_buf)
             .map_err(|e| format!("bind indexer block destinations: {e}"))?;
@@ -2363,6 +2529,9 @@ enum ShardedMixerGraph<S = NativeGraphSlot> {
         partial_out: WorkflowTensor,
         join_out: Option<WorkflowTensor>,
         pre_out: Option<WorkflowTensor>,
+        /// Exported `[M, H]` pre-mixer shortcut input when sublayer 1 is a
+        /// `RoutedFfn` with `routed_input: Some(ShortcutInput)`.
+        shortcut_out: Option<WorkflowTensor>,
         /// Exported `[M, H]` mixed input from rank 0's LowRank HyperConnections
         /// mix site when a separate draft taps `(block_index, 0)`.
         tap_out: Option<WorkflowTensor>,
@@ -2387,6 +2556,9 @@ enum ShardedMixerGraph<S = NativeGraphSlot> {
         hidden_out: WorkflowTensor,
         join_out: Option<WorkflowTensor>,
         pre_out: Option<WorkflowTensor>,
+        /// Exported `[M, H]` pre-mixer shortcut input when sublayer 1 is a
+        /// `RoutedFfn` with `routed_input: Some(ShortcutInput)`.
+        shortcut_out: Option<WorkflowTensor>,
         /// Exported `[M, H]` mixed input from rank 0's LowRank HyperConnections
         /// mix site when a separate draft taps `(block_index, 0)`.
         tap_out: Option<WorkflowTensor>,
@@ -2479,11 +2651,15 @@ struct ShardedWholeFfn<S = NativeGraphSlot> {
     outputs: Option<NativeGraphOutputs>,
     hidden_in: NativePort,
     pre_in: Option<NativePort>,
+    shortcut_in: Option<NativePort>,
     /// Partial FFN contribution summed onto zeros (`sharded == true`) or full
     /// updated residual (`sharded == false`, replicated on every rank with zero
     /// AllReduce).
     output: WorkflowTensor,
     join_out: Option<WorkflowTensor>,
+    /// Exported `[M, H]` `site.input` for latent-width EP finish when
+    /// `GeneralRouted` has a replicated `shared` expert under HyperConnections.
+    shared_input_out: Option<WorkflowTensor>,
     pre_out: Option<WorkflowTensor>,
     /// Exported `[M, H]` mixed input from rank 0's LowRank HyperConnections
     /// mix site when a separate draft taps `(block_index, 1)`.
@@ -2515,6 +2691,7 @@ struct ShardedGroupedStreamedFfn<S = NativeGraphSlot> {
     front: ShardedGroupedStage<S>,
     front_hidden_in: NativePort,
     front_pre_in: Option<NativePort>,
+    front_shortcut_in: Option<NativePort>,
     front_crossing: Crossing<NativePort>,
     /// Exported `[M, H]` `site.input` from `Front` when `GeneralRouted` has a
     /// shared expert under `ResidualForm::HyperConnections` (`S > 1`), so
@@ -3243,6 +3420,7 @@ impl ShardedDrafterRuntime {
     pub(crate) fn ensure_program_bound(
         &mut self,
         attested: &AttestedPrograms,
+        bank: Option<Arc<ExpertBank>>,
         definition: &ModelDefinition,
     ) -> Result<(), String> {
         if self.program.is_some() {
@@ -3253,7 +3431,7 @@ impl ShardedDrafterRuntime {
             .load(&self.charges)
             .map_err(|e| format!("sharded drafter weight import failed: {e}"))?;
         let program = attested
-            .bind_head(&self.charges, resident, None, definition)
+            .bind_head(&self.charges, resident, bank, definition)
             .map_err(|e| format!("sharded drafter bind failed: {e}"))?;
         if matches!(
             program,
@@ -3377,6 +3555,7 @@ impl ShardedDrafterRuntime {
     pub(crate) fn step(
         &mut self,
         attested: &AttestedPrograms,
+        bank: Option<Arc<ExpertBank>>,
         definition: &ModelDefinition,
         head_seq: magnitude_state::SequenceState,
         operation: &crate::Operation,
@@ -3409,7 +3588,7 @@ impl ShardedDrafterRuntime {
             ));
         }
 
-        if let Err(e) = self.ensure_program_bound(attested, definition) {
+        if let Err(e) = self.ensure_program_bound(attested, bank, definition) {
             return Err((Some(head_seq), e));
         }
 
@@ -3690,6 +3869,78 @@ impl ShardedChainPassGroup {
             .saturating_add(self.pass_output_arena.bytes())
             .saturating_add(self.combine_output_arena.bytes())
     }
+}
+
+struct ChainStepPlan<'a, 'b> {
+    p: usize,
+    num_places: usize,
+    chunk_rows: usize,
+    chunk_lens: &'a [usize],
+    has_tail_class: bool,
+    full_class_key: ShardedClassKey,
+    tail_class_key: ShardedClassKey,
+    is_hc: bool,
+    has_reduced_buf: bool,
+    row_bytes: usize,
+    use_copy_engine_ar: bool,
+    collect_full_logits: bool,
+    streams: Option<&'a [*mut std::ffi::c_void]>,
+    conditioning: Option<&'a [ConditioningOverlay<'b>]>,
+    chain_advance: &'a magnitude_state::MeshChainAdvance,
+    place_controls: &'a [Vec<PlaceControlBufs>],
+    place_entry_token_bytes: &'a [Vec<Vec<u8>>],
+    bank_steps: &'a [Option<Vec<crate::experts::ExpertStep>>],
+    bank_merges: &'a [Vec<usize>],
+    bank_servings: &'a [Option<crate::experts::ChainServing>],
+    bank_group_reads: &'a [Option<usize>],
+}
+
+impl ChainStepPlan<'_, '_> {
+    fn place_class_key(&self, place: usize) -> ShardedClassKey {
+        if self.chunk_lens[place] == self.chunk_rows {
+            self.full_class_key
+        } else {
+            self.tail_class_key
+        }
+    }
+
+    fn need_partial_tensor(&self) -> bool {
+        self.streams.is_none()
+    }
+}
+
+struct ChainStepState<'a> {
+    completions: &'a mut Vec<NativeGraphCompletion>,
+    conditioning_staging: &'a mut Vec<Tensor>,
+    conditioning_outputs: &'a mut Vec<NativeGraphOutputs>,
+    accepted_dma_pass_fences: &'a mut Vec<seismic::TransferSync>,
+    argmax_participated: &'a mut [bool],
+    argmax_enqueued: &'a mut bool,
+    any_unfenced: &'a mut bool,
+    copy_engine_used: &'a mut bool,
+    place_residuals: &'a mut Vec<Vec<Tensor>>,
+    place_residual_ptrs: &'a mut Vec<Vec<u64>>,
+    place_pre: &'a mut Vec<Vec<Option<Tensor>>>,
+    pending: Vec<Option<NativeGraphSequence>>,
+    pending_ngram_indices: Vec<Vec<usize>>,
+    queued_ngram_reads: QueuedNGramReads,
+    partial_ptrs: Vec<u64>,
+    partial_tensors: Vec<Option<Tensor>>,
+    step_kept_tensors: Vec<Tensor>,
+}
+
+#[derive(Clone, Copy)]
+struct ChainLayerFfnSpec {
+    layer_idx: usize,
+    is_sharded: bool,
+    has_post_norm: bool,
+}
+
+struct ChainGroupedFrontResult {
+    rank_filled: Vec<bool>,
+    rank_windows: Vec<u64>,
+    front_shared_inputs: Vec<Vec<Option<Tensor>>>,
+    ffn_joins: Vec<Vec<Option<Tensor>>>,
 }
 
 fn build_chain_front_slots_for_layer(
@@ -5979,7 +6230,8 @@ impl ShardedRank {
                     (constant_reals(topo_f64), constant(nums_u64))
                 };
                 let mut combine_graph = self.device.native_graph();
-                let combine_hidden_in = if routed_op.shared.is_some() {
+                let is_latent_ep = routed_op.latent.as_ref().is_some_and(|l| l.norm.is_some());
+                let combine_hidden_in = if !is_latent_ep && routed_op.shared.is_some() {
                     Some(
                         GraphDraft::port(
                             &mut combine_graph,
@@ -6021,12 +6273,20 @@ impl ShardedRank {
                     ffn_scope,
                     &mut combine_weights,
                     &mut combine_consts,
-                    combine_residual,
-                    operators::routed::graph::RoutedSum::Branch,
+                    if is_latent_ep { None } else { combine_residual },
+                    if is_latent_ep {
+                        operators::routed::graph::RoutedTarget::LatentPartial
+                    } else {
+                        operators::routed::graph::RoutedTarget::Full(
+                            operators::routed::graph::RoutedSum::Branch,
+                        )
+                    },
                     &rows_dim,
                     seismic::Argument::from(eps),
-                    Some(combine_split.split()),
-                    None,
+                    operators::routed::graph::GeneralRoutedOptions {
+                        split: Some(combine_split.split()),
+                        ..Default::default()
+                    },
                 )
                 .map_err(|e| format!("block {block_idx} chain general combine: {e}"))?;
                 combine_graph
@@ -7305,6 +7565,7 @@ impl ShardedRank {
                 batch_rows,
                 &ffn_in,
                 None,
+                None,
                 Some(&ffn_out_buf),
                 None,
                 None,
@@ -7391,7 +7652,7 @@ impl ShardedRank {
         pre_val: &mut Option<Tensor>,
         adv_bindings: &magnitude_state::OwnedAdvanceBindings,
         seq: &mut NativeGraphSequence,
-    ) -> Result<(bool, Tensor, Option<Tensor>), String> {
+    ) -> Result<(bool, Tensor, Option<Tensor>, Option<Tensor>), String> {
         let charges = &self.charges;
         let g = self
             .pipelined_banks
@@ -7421,6 +7682,7 @@ impl ShardedRank {
                 partial_out,
                 join_out,
                 pre_out,
+                shortcut_out,
                 ..
             } => {
                 let mut bindings = bound.bindings();
@@ -7453,11 +7715,12 @@ impl ShardedRank {
                     .exported(partial_out)
                     .ok_or("attn did not export partial")?;
                 let join_t = join_out.as_ref().and_then(|j| out.exported(j));
+                let shortcut_t = shortcut_out.as_ref().and_then(|s| out.exported(s));
                 if let Some(p_out) = pre_out {
                     *pre_val = out.exported(p_out);
                 }
                 *outputs = Some(out);
-                Ok((*sharded, partial, join_t))
+                Ok((*sharded, partial, join_t, shortcut_t))
             }
             ShardedMixerGraph::Recurrent {
                 component_offset,
@@ -7472,6 +7735,7 @@ impl ShardedRank {
                 hidden_out,
                 join_out,
                 pre_out,
+                shortcut_out,
                 ..
             } => {
                 let mut bindings = bound.bindings();
@@ -7512,11 +7776,12 @@ impl ShardedRank {
                     .exported(hidden_out)
                     .ok_or("recurrent did not export hidden")?;
                 let join_t = join_out.as_ref().and_then(|j| out.exported(j));
+                let shortcut_t = shortcut_out.as_ref().and_then(|s| out.exported(s));
                 if let Some(p_out) = pre_out {
                     *pre_val = out.exported(p_out);
                 }
                 *outputs = Some(out);
-                Ok((*sharded, out_t, join_t))
+                Ok((*sharded, out_t, join_t, shortcut_t))
             }
             ShardedMixerGraph::BlockAttention => {
                 Err("unexpected BlockAttention on non-BAR pipelined path".into())
@@ -7557,6 +7822,7 @@ impl ShardedRank {
         queue_post_norm(charges, pn_g, residual_in, seq, label).map(Some)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn queue_pipelined_hc_join(
         &mut self,
         bank_b: bool,
@@ -7564,6 +7830,7 @@ impl ShardedRank {
         is_ffn: bool,
         residual_in: &Tensor,
         join_t: Option<&Tensor>,
+        shared_input_t: Option<&Tensor>,
         seq: &mut NativeGraphSequence,
     ) -> Result<Option<Tensor>, String> {
         let charges = &self.charges;
@@ -7583,25 +7850,10 @@ impl ShardedRank {
         let Some(join_g) = join_opt else {
             return Ok(None);
         };
-        let jt = join_t.ok_or("missing hc_join tensor")?;
-        let mut b = join_g.bound.bindings();
-        b.set(charges, &join_g.streams_in, residual_in)
-            .map_err(|e| e.to_string())?;
-        b.set(charges, &join_g.join_in, jt)
-            .map_err(|e| e.to_string())?;
-        let os = join_g.outputs.take().expect("hc_join outputs");
         let label = if is_ffn { "ffn hc_join" } else { "attn hc_join" };
-        let out = join_g
-            .slot
-            .attach(b, os)
-            .map_err(|e| format!("attach {label}: {e}"))?
-            .queue(seq)
-            .map_err(|e| format!("queue {label}: {e}"))?;
-        let next_res = out
-            .exported(&join_g.streams_out)
-            .ok_or_else(|| format!("{label} did not export streams"))?;
-        join_g.outputs = Some(out);
-        Ok(Some(next_res))
+        join_g
+            .queue_join(charges, residual_in, join_t, shared_input_t, seq, label)
+            .map(Some)
     }
 
     fn queue_pipelined_hc_collapse(
@@ -7730,6 +7982,7 @@ impl ShardedRank {
             let rank_idx = self.rank;
             let mut push_ar = |seq: &mut NativeGraphSequence,
                                sub: usize,
+                               ar_elems: usize,
                                partial_ptr: u64,
                                dst_ptr: u64,
                                mode: seismic_collectives::ReduceWriteMode,
@@ -7743,7 +7996,7 @@ impl ShardedRank {
                         b_idx,
                         sub,
                         prev_barrier_by_sub[sub],
-                        batch_elems,
+                        ar_elems,
                         partial_ptr,
                         dst_ptr,
                         num_chunks,
@@ -7815,6 +8068,7 @@ impl ShardedRank {
                         let ar_done = push_ar(
                             &mut seq,
                             b_ord,
+                            batch_elems,
                             partial_ptr,
                             attn_dsts[b_ord],
                             seismic_collectives::ReduceWriteMode::OverwriteDst,
@@ -7849,6 +8103,7 @@ impl ShardedRank {
                             push_ar(
                                 &mut seq,
                                 ffn_sub,
+                                batch_elems,
                                 partial_ptr,
                                 ffn_dsts[b_ord],
                                 seismic_collectives::ReduceWriteMode::OverwriteDst,
@@ -7910,7 +8165,7 @@ impl ShardedRank {
                 };
 
                 for layer_idx in 0..num_layers {
-                    let (mixer_has_pn, ffn_has_pn) = {
+                    let (mixer_has_pn, ffn_has_pn, ffn_has_join) = {
                         let l0 = &self
                             .pipelined_banks
                             .as_ref()
@@ -7920,6 +8175,10 @@ impl ShardedRank {
                         (
                             l0.mixer.has_post_norm(),
                             l0.ffn.as_ref().is_some_and(ShardedFfnGraph::has_post_norm),
+                            l0.ffn
+                                .as_ref()
+                                .and_then(ShardedFfnGraph::hc_join)
+                                .is_some(),
                         )
                     };
                     let mixer_overwrite = is_hc || mixer_has_pn;
@@ -7928,7 +8187,7 @@ impl ShardedRank {
                     } else {
                         mixer_reduce_mode(&self.definition.decoder, is_hc)
                     };
-                    let ffn_overwrite = is_hc || ffn_has_pn;
+                    let ffn_overwrite = is_hc || ffn_has_join || ffn_has_pn;
                     let ffn_ar_mode = if ffn_overwrite {
                         seismic_collectives::ReduceWriteMode::OverwriteDst
                     } else {
@@ -7936,12 +8195,13 @@ impl ShardedRank {
                     };
                     // Mixer A (then B) + Copy-Engine AR.
                     let mut mixer_joins: [Option<Tensor>; 2] = [None, None];
+                    let mut mixer_shortcuts: [Option<Tensor>; 2] = [None, None];
                     let mut mixer_nodes: [Option<seismic::DagNode>; 2] = [None, None];
                     for b_ord in 0..num_banks {
                         let bank_b = b_ord == 1;
                         let res_in = residual[b_ord].as_ref().expect("residual").clone();
                         let mut pre_tmp = pre_val[b_ord].take();
-                        let ((sharded, out_t, join_t), mixer_done) =
+                        let ((sharded, out_t, join_t, shortcut_t), mixer_done) =
                             seq.dag_run(&[bank_dep[b_ord]], |s| {
                                 self.queue_pipelined_mixer(
                                     bank_b,
@@ -7954,6 +8214,7 @@ impl ShardedRank {
                             })?;
                         pre_val[b_ord] = pre_tmp;
                         mixer_joins[b_ord] = join_t;
+                        mixer_shortcuts[b_ord] = shortcut_t;
                         mixer_nodes[b_ord] = Some(mixer_done);
                         if sharded {
                             let partial_ptr = out_t.device_address();
@@ -7966,6 +8227,7 @@ impl ShardedRank {
                             bank_dep[b_ord] = push_ar(
                                 &mut seq,
                                 b_ord,
+                                batch_elems,
                                 partial_ptr,
                                 dst_ptr,
                                 mixer_ar_mode,
@@ -7992,6 +8254,7 @@ impl ShardedRank {
                                     false,
                                     &res_in,
                                     Some(&jt),
+                                    None,
                                     s,
                                 )
                             })?;
@@ -8033,6 +8296,7 @@ impl ShardedRank {
                         }
                         let res_in = residual[b_ord].as_ref().expect("residual").clone();
                         let pre_in_opt = pre_val[b_ord].clone();
+                        let shortcut_opt = mixer_shortcuts[b_ord].take();
                         let (ffn_out, ffn_done) = seq.dag_run(&[ffn_dep], |s| {
                             queue_whole_ffn_with_probe(
                                 self,
@@ -8041,6 +8305,7 @@ impl ShardedRank {
                                 batch_rows,
                                 &res_in,
                                 pre_in_opt.as_ref(),
+                                shortcut_opt.as_ref(),
                                 None,
                                 None,
                                 None,
@@ -8050,39 +8315,68 @@ impl ShardedRank {
                                 s,
                             )
                         })?;
+                        if let Some(st) = shortcut_opt {
+                            retained.push(st);
+                        }
                         if let Some(p_out) = ffn_out.pre {
                             retained.push(p_out.clone());
                             pre_val[b_ord] = Some(p_out);
                         }
                         if ffn_out.sharded {
                             let partial_ptr = ffn_out.output.device_address();
-                            let dst_ptr = if ffn_overwrite {
-                                hc_dsts[b_ord]
-                            } else {
-                                residual[b_ord].as_ref().expect("residual").device_address()
+                            let (ffn_ar_elems, dst_ptr) = {
+                                let j = self
+                                    .pipelined_banks
+                                    .as_ref()
+                                    .expect("pipelined banks ensured")
+                                    .bank(bank_b)
+                                    .layers[layer_idx]
+                                    .ffn
+                                    .as_ref()
+                                    .and_then(ShardedFfnGraph::hc_join);
+                                let elems = j.map_or(batch_elems, |jg| {
+                                    jg.reduce_elem_count(batch_rows, batch_elems)
+                                });
+                                let dst = if let Some(jg) = j {
+                                    jg.reduce_dst_ptr(has_reduced_buf.then_some(hc_dsts[b_ord]))
+                                } else if ffn_overwrite {
+                                    hc_dsts[b_ord]
+                                } else {
+                                    residual[b_ord].as_ref().expect("residual").device_address()
+                                };
+                                (elems, dst)
                             };
                             retained.push(ffn_out.output);
                             let ar_done = push_ar(
                                 &mut seq,
                                 if split { b_ord } else { 1 },
+                                ffn_ar_elems,
                                 partial_ptr,
                                 dst_ptr,
                                 ffn_ar_mode,
                                 ffn_done,
                             )?;
-                            if let Some(jt) = ffn_out.join {
+                            if ffn_has_join {
                                 let res_in = residual[b_ord].as_ref().expect("residual").clone();
+                                let jt_opt = ffn_out.join;
+                                let si_opt = ffn_out.shared_input;
                                 let (joined_opt, join_done) = seq.dag_run(&[ar_done], |s| {
                                     self.queue_pipelined_hc_join(
                                         bank_b,
                                         layer_idx,
                                         true,
                                         &res_in,
-                                        Some(&jt),
+                                        jt_opt.as_ref(),
+                                        si_opt.as_ref(),
                                         s,
                                     )
                                 })?;
-                                retained.push(jt);
+                                if let Some(jt) = jt_opt {
+                                    retained.push(jt);
+                                }
+                                if let Some(si) = si_opt {
+                                    retained.push(si);
+                                }
                                 if let Some(next_res) = joined_opt {
                                     retained.push(next_res.clone());
                                     residual[b_ord] = Some(next_res);
@@ -8486,7 +8780,142 @@ impl ShardedRank {
             slot: (),
             outputs: None,
             streams_in,
+            join_in: Some(join_in),
+            shared_input_in: None,
+            latent: None,
+            streams_out,
+        })
+    }
+
+    /// Build the post-AllReduce finish graph for a latent-normed EP routed FFN:
+    /// reads the `[M, latent_width] f32` AllReduced latent sum from a dedicated
+    /// `latent_reduced_buf`, runs the replicated `shared` expert, applies
+    /// `LatentNorm` + `LatentUp`, and (under HyperConnections) joins into the
+    /// residual streams via `stream_join`.
+    #[allow(clippy::too_many_arguments)]
+    fn build_latent_finish_graph(
+        &self,
+        graph_charges: &Charges,
+        streams_geom: Option<StreamsGeometry>,
+        streams_kernels: Option<&crate::native::StreamsKernels>,
+        gen_kernels: &crate::native::GeneralRoutedKernels,
+        g_topo: &operators::routed::graph::GeneralRoutedTopology,
+        g_nums: &operators::routed::graph::GeneralRoutedLayer,
+        planned: &(impl PlannedWeights + ?Sized),
+        scope: WeightScope,
+        rows: u64,
+        hidden: u64,
+        latent_width: u64,
+        eps: f32,
+        has_shared: bool,
+        submission: SubmissionMode,
+        family_constants: &FamilyConstants,
+        const_cache: &mut ConstantTensors,
+        all_constants: &mut Vec<Tensor>,
+    ) -> Result<ShardedHcJoinGraph<()>, String> {
+        let latent_reduced_buf =
+            Tensor::zeros(graph_charges, Element::f32(), &[rows, latent_width])
+                .map_err(|e| format!("alloc latent_reduced_buf: {e}"))?;
+        let mut g = self.device.native_graph();
+        let rows_dim = Dim::from(rows);
+        let hidden_dim = Dim::from(hidden);
+        let latent_dim = Dim::from(latent_width);
+        let streams_w = Dim::from(streams_geom.map_or(hidden, |s| s.width()));
+        let streams_in = GraphDraft::port(&mut g, Element::f32(), &[&rows_dim, &streams_w])
+            .map_err(|e| e.to_string())?;
+        let reduced_in = GraphDraft::port(&mut g, Element::f32(), &[&rows_dim, &latent_dim])
+            .map_err(|e| e.to_string())?;
+        let join_in = match streams_geom {
+            Some(geom) => Some(
+                GraphDraft::port(&mut g, Element::f32(), &[&rows_dim, &Dim::from(geom.join_width())])
+                    .map_err(|e| e.to_string())?,
+            ),
+            None => None,
+        };
+        let shared_input_in = if streams_geom.is_some() && has_shared {
+            Some(
+                GraphDraft::port(&mut g, Element::f32(), &[&rows_dim, &hidden_dim])
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        let mut w_ports = Vec::new();
+        let mut consts = Vec::new();
+        let (finish_residual, finish_sum) = if streams_geom.is_some() {
+            (
+                shared_input_in.as_ref().map(|p| p.tensor()),
+                operators::routed::graph::RoutedSum::Branch,
+            )
+        } else {
+            (
+                Some(streams_in.tensor()),
+                operators::routed::graph::RoutedSum::Residual,
+            )
+        };
+        let ffn_out = operators::routed::graph::general_routed_latent_finish(
+            &mut g,
+            gen_kernels.into(),
+            g_topo,
+            g_nums,
+            planned,
+            scope,
+            &mut w_ports,
+            &mut consts,
+            finish_residual,
+            finish_sum,
+            reduced_in.tensor().clone(),
+            &rows_dim,
+            seismic::Argument::from(eps),
+        )
+        .map_err(|e| format!("latent finish graph: {e}"))?;
+        let streams_out = match (streams_geom, streams_kernels, &join_in) {
+            (Some(geom), Some(s_kernels), Some(j_port)) => {
+                let s_entries: StreamsEntries<'_, NativeGraph> = s_kernels.into();
+                stream_join(
+                    &mut g,
+                    s_entries.join,
+                    geom.numbers(),
+                    streams_in.tensor(),
+                    &ffn_out,
+                    j_port.tensor(),
+                    rows,
+                )
+                .map_err(|e| format!("latent finish stream_join: {e}"))?
+            }
+            (None, _, None) => ffn_out,
+            _ => return Err("latent finish streams geometry disagrees with kernels".into()),
+        };
+        g.export(&streams_out).map_err(|e| e.to_string())?;
+        let plan =
+            seal_plan_with_mode(g, submission).map_err(|e| format!("seal latent finish: {e}"))?;
+        let mut fixed: Vec<(&NativePort, Tensor)> = Vec::new();
+        fixed.push((&reduced_in, latent_reduced_buf.clone()));
+        for (wp, np) in &w_ports {
+            fixed.push((np, bind_weight_port(&self.resident, wp)?));
+        }
+        for c in &mut consts {
+            family_constants.share(c);
+            let t = const_cache.tensor(c)?;
+            fixed.push((c.port(), t.clone()));
+            all_constants.push(t);
+        }
+        let fixed_refs: Vec<(&NativePort, &Tensor)> = fixed.iter().map(|(p, t)| (*p, t)).collect();
+        let bound = plan
+            .bind_static(graph_charges, &fixed_refs)
+            .map_err(|e| format!("bind latent finish: {e}"))?;
+        Ok(ShardedHcJoinGraph {
+            plan,
+            bound,
+            slot: (),
+            outputs: None,
+            streams_in,
             join_in,
+            shared_input_in,
+            latent: Some(LatentReduction {
+                width: latent_width,
+                reduced_buf: latent_reduced_buf,
+            }),
             streams_out,
         })
     }
@@ -8547,6 +8976,20 @@ impl ShardedRank {
             )
             .map_err(|e| format!("hc low-rank exit mix_site: {e}"))?
             .partials
+        } else if let Some(static_entry) = entries.static_mix() {
+            static_read(
+                &mut g,
+                static_entry.read_only,
+                planned,
+                WeightScope::Target,
+                WeightKind::HyperConnectionRead,
+                streams_geom.numbers(),
+                streams_in.tensor(),
+                rows,
+                &mut w_ports,
+                &mut consts,
+            )
+            .map_err(|e| format!("hc static exit read: {e}"))?
         } else {
             let collapse_entry = entries
                 .sinkhorn()
@@ -8942,6 +9385,10 @@ impl ShardedRank {
                 block: block_u32,
                 sublayer: 0,
             });
+            let ffn_shortcut_input = paired.feed_forward.as_ref().and_then(|f| match &f.op {
+                operators::FeedForward::GeneralRouted(r) => r.routed_input.as_ref(),
+                _ => None,
+            });
             if let Some(unsupported) =
                 sharded_mesh_unsupported_output_form_for(&paired.mixer_output)
             {
@@ -9003,9 +9450,15 @@ impl ShardedRank {
                                 Some(SelectionSite {
                                     shape,
                                     scored,
-                                    window_rows: u64::try_from(win_store.rows)
-                                        .map_err(|_| "indexer window rows exceed u64")?,
-                                    window_slab_rows: win_store.slab_rows,
+                                    window: win_store
+                                        .map(|w| -> Result<crate::operators::attention::pooled::PickedPlane, String> {
+                                            Ok(crate::operators::attention::pooled::PickedPlane {
+                                                rows: u64::try_from(w.rows)
+                                                    .map_err(|_| "indexer window rows exceed u64")?,
+                                                slab_rows: w.slab_rows,
+                                            })
+                                        })
+                                        .transpose()?,
                                     block_rows: u64::try_from(blk_store.rows)
                                         .map_err(|_| "indexer block rows exceed u64")?,
                                     block_slab_rows: blk_store.slab_rows,
@@ -9040,6 +9493,15 @@ impl ShardedRank {
                     let mut m_graph = self.device.native_graph();
                     let mut m_weights = Vec::new();
                     let mut m_consts = Vec::new();
+                    let attn_shortcut_scope = ffn_shortcut_input
+                        .as_ref()
+                        .and_then(|s| s.stream_read.as_ref())
+                        .map(|_| {
+                            WeightScope::TargetSublayer(SublayerIndex {
+                                block: block_u32,
+                                sublayer: 1,
+                            })
+                        });
                     let (
                         m_hidden_port,
                         m_pre_in,
@@ -9048,6 +9510,7 @@ impl ShardedRank {
                         mut m_join_out,
                         m_pre_out,
                         m_hc_join,
+                        m_fused_shortcut,
                     ) = if let Some(geom) = streams_geom {
                         let s_kernels = block_handle.streams.as_ref().ok_or_else(|| {
                             format!("block {block_idx}: missing streams kernels")
@@ -9061,6 +9524,7 @@ impl ShardedRank {
                             0,
                             rows,
                             paired.epsilon() as f32,
+                            attn_shortcut_scope,
                             &mut m_weights,
                             &mut m_consts,
                         )
@@ -9085,6 +9549,7 @@ impl ShardedRank {
                             Some(site.join_values),
                             site.pre_out,
                             hc_join,
+                            site.shortcut_tensor,
                         )
                     } else {
                         let port = GraphDraft::port(
@@ -9094,7 +9559,7 @@ impl ShardedRank {
                         )
                         .map_err(|e| e.to_string())?;
                         let tensor = port.tensor().clone();
-                        (port, None, tensor, InputForm::SINGLE, None, None, None)
+                        (port, None, tensor, InputForm::SINGLE, None, None, None, None)
                     };
                     let (m_zeros_opt, m_join, m_hc_extract) = if let (Some(geom), Some(s_kernels)) =
                         (streams_geom, block_handle.streams.as_ref())
@@ -9166,7 +9631,7 @@ impl ShardedRank {
                         planned,
                         mixer_scope,
                         (&m_topo, &m_nums),
-                        (m_input_form, true),
+                        (m_input_form, true, attn_entries.fuses_indexer_query()),
                         None,
                         (&mut m_weights, &mut m_consts),
                     )
@@ -9214,6 +9679,18 @@ impl ShardedRank {
                     if let Some(p) = &m_pre_out {
                         m_graph.export(p).map_err(|e| e.to_string())?;
                     }
+                    let m_shortcut_out = match (ffn_shortcut_input, m_fused_shortcut) {
+                        (Some(_), Some(shortcut_t)) => {
+                            m_graph.export(&shortcut_t).map_err(|e| e.to_string())?;
+                            Some(shortcut_t)
+                        }
+                        (Some(_), None) => {
+                            return Err(format!(
+                                "block {block_idx}: ShardedMeshExecutor ShortcutInput requires Static HyperConnections stream_read"
+                            ));
+                        }
+                        (None, _) => None,
+                    };
                     let m_tap_out = if draft_low_rank_taps.contains(&(block_u32, 0)) {
                         m_graph.export(&m_attn_input).map_err(|e| e.to_string())?;
                         Some(m_attn_input)
@@ -9238,9 +9715,24 @@ impl ShardedRank {
                             Some(IndexerHistoryPorts { planes, tables }),
                             Some((win_dom, blk_dom)),
                         ) => {
-                            let _ = domain_controls.get(win_dom.0).ok_or_else(|| {
-                                format!("block {block_idx} indexer window domain out of bounds")
-                            })?;
+                            let window = match (&tables.window, win_dom) {
+                                (Some(win_tables), Some(wd)) => {
+                                    let _ = domain_controls.get(wd.0).ok_or_else(|| {
+                                        format!("block {block_idx} indexer window domain out of bounds")
+                                    })?;
+                                    Some((
+                                        wd.0,
+                                        win_tables.visible.clone(),
+                                        win_tables.destinations.clone(),
+                                    ))
+                                }
+                                (None, None) => None,
+                                _ => {
+                                    return Err(format!(
+                                        "block {block_idx}: indexer window control ports disagree with domain"
+                                    ));
+                                }
+                            };
                             let blk_ctrl = domain_controls.get(blk_dom.0).ok_or_else(|| {
                                 format!("block {block_idx} indexer block domain out of bounds")
                             })?;
@@ -9259,10 +9751,8 @@ impl ShardedRank {
                                     ports: planes.clone(),
                                 },
                                 ShardedIndexerControlPorts {
-                                    window_domain: win_dom.0,
+                                    window,
                                     block_domain: blk_dom.0,
-                                    window_visible: tables.window_visible.clone(),
-                                    window_destinations: tables.window_destinations.clone(),
                                     block_destinations: tables.block_destinations.clone(),
                                     block_visible: tables
                                         .index
@@ -9313,6 +9803,7 @@ impl ShardedRank {
                         partial_out: m_partial,
                         join_out: m_join_out,
                         pre_out: m_pre_out,
+                        shortcut_out: m_shortcut_out,
                         tap_out: m_tap_out,
                         hc_join: m_hc_join,
                         post_norm: m_post_norm,
@@ -9335,6 +9826,15 @@ impl ShardedRank {
                     let mut m_weights = Vec::new();
                     let mut m_consts = Vec::new();
                     let rec_sharded = self.recurrent_sharded;
+                    let rec_shortcut_scope = ffn_shortcut_input
+                        .as_ref()
+                        .and_then(|s| s.stream_read.as_ref())
+                        .map(|_| {
+                            WeightScope::TargetSublayer(SublayerIndex {
+                                block: block_u32,
+                                sublayer: 1,
+                            })
+                        });
                     let (
                         m_hidden_port,
                         m_pre_in,
@@ -9343,6 +9843,7 @@ impl ShardedRank {
                         mut m_join_out,
                         m_pre_out,
                         m_hc_join,
+                        m_fused_shortcut,
                     ) = if let Some(geom) = streams_geom {
                         let s_kernels = block_handle.streams.as_ref().ok_or_else(|| {
                             format!("block {block_idx}: missing streams kernels for GatedDelta")
@@ -9356,6 +9857,7 @@ impl ShardedRank {
                             0,
                             rows,
                             paired.epsilon() as f32,
+                            rec_shortcut_scope,
                             &mut m_weights,
                             &mut m_consts,
                         )
@@ -9380,6 +9882,7 @@ impl ShardedRank {
                             Some(site.join_values),
                             site.pre_out,
                             hc_join,
+                            site.shortcut_tensor,
                         )
                     } else {
                         let port = GraphDraft::port(
@@ -9389,7 +9892,7 @@ impl ShardedRank {
                         )
                         .map_err(|e| e.to_string())?;
                         let tensor = port.tensor().clone();
-                        (port, None, tensor, InputForm::SINGLE, None, None, None)
+                        (port, None, tensor, InputForm::SINGLE, None, None, None, None)
                     };
                     let (m_zeros_opt, rec_join, m_hc_extract) = if let (Some(geom), Some(s_kernels)) =
                         (streams_geom, block_handle.streams.as_ref())
@@ -9468,6 +9971,18 @@ impl ShardedRank {
                     if let Some(p) = &m_pre_out {
                         m_graph.export(p).map_err(|e| e.to_string())?;
                     }
+                    let m_shortcut_out = match (ffn_shortcut_input, m_fused_shortcut) {
+                        (Some(_), Some(shortcut_t)) => {
+                            m_graph.export(&shortcut_t).map_err(|e| e.to_string())?;
+                            Some(shortcut_t)
+                        }
+                        (Some(_), None) => {
+                            return Err(format!(
+                                "block {block_idx}: ShardedMeshExecutor ShortcutInput requires Static HyperConnections stream_read"
+                            ));
+                        }
+                        (None, _) => None,
+                    };
                     let m_tap_out = if draft_low_rank_taps.contains(&(block_u32, 0)) {
                         m_graph.export(&m_rec_input).map_err(|e| e.to_string())?;
                         Some(m_rec_input)
@@ -9516,6 +10031,7 @@ impl ShardedRank {
                         hidden_out: m_out,
                         join_out: m_join_out,
                         pre_out: m_pre_out,
+                        shortcut_out: m_shortcut_out,
                         tap_out: m_tap_out,
                         hc_join: m_hc_join,
                     }
@@ -9573,6 +10089,7 @@ impl ShardedRank {
                             1,
                             rows,
                             eps,
+                            None,
                             &mut f_weights,
                             &mut f_consts,
                         )
@@ -9737,6 +10254,7 @@ impl ShardedRank {
 
                         let (
                             front_stage,
+                            front_shortcut_in,
                             front_crossing,
                             shared_input_out,
                             f_tap_out,
@@ -9747,6 +10265,7 @@ impl ShardedRank {
                             combine_hidden_in,
                             combine_back_ports,
                             combine_output,
+                            latent_finish_spec,
                         ) = match (&ffn_sub.op, ffn_kernels) {
                             (
                                 operators::FeedForward::Routed(routed_op),
@@ -10053,6 +10572,7 @@ impl ShardedRank {
 
                                 (
                                     front_stage,
+                                    None,
                                     front_crossing,
                                     None,
                                     f_tap_out,
@@ -10063,6 +10583,7 @@ impl ShardedRank {
                                     None,
                                     combine_back_ports,
                                     combine_output,
+                                    None,
                                 )
                             }
                             (
@@ -10124,8 +10645,20 @@ impl ShardedRank {
                                 } else {
                                     None
                                 };
+                                let front_shortcut_in = if routed_op.routed_input.is_some() {
+                                    Some(
+                                        GraphDraft::port(
+                                            &mut f_graph,
+                                            Element::f32(),
+                                            &[&rows_dim, &hidden_dim],
+                                        )
+                                        .map_err(|e| e.to_string())?,
+                                    )
+                                } else {
+                                    None
+                                };
                                 let (_, front_step_inputs) =
-                                    operators::routed::graph::general_routed_with_ownership(
+                                    operators::routed::graph::general_routed(
                                         &mut f_graph,
                                         gen_kernels.into(),
                                         front_bank,
@@ -10136,12 +10669,22 @@ impl ShardedRank {
                                         &mut f_weights,
                                         &mut f_consts,
                                         Some(&f_input_tensor),
-                                        operators::routed::graph::RoutedSum::Branch,
+                                        operators::routed::graph::RoutedTarget::Full(
+                                            operators::routed::graph::RoutedSum::Branch,
+                                        ),
                                         &rows_dim,
                                         seismic::Argument::from(eps),
-                                        Some(front_split.split()),
-                                        Some(grouped_owned),
-                                        front_media_mask.as_ref().map(|p| p.tensor()),
+                                        operators::routed::graph::GeneralRoutedOptions {
+                                            input: operators::routed::graph::RoutedInput::from_shortcut(
+                                                front_shortcut_in.as_ref().map(|p| p.tensor()),
+                                            ),
+                                            split: Some(front_split.split()),
+                                            owned: Some(grouped_owned),
+                                            media_mask: front_media_mask
+                                                .as_ref()
+                                                .map(|p| p.tensor()),
+                                            ..Default::default()
+                                        },
                                     )
                                     .map_err(|e| {
                                         format!(
@@ -10285,20 +10828,27 @@ impl ShardedRank {
                                     "ffn pass",
                                 )?;
 
-                                // 4. Combine (RoutedSum::Branch -> partial summed onto zeros)
+                                // 4. Combine (RoutedSum::Branch -> partial summed onto zeros, or
+                                // latent partial `[M, latent_width]` when `latent.norm.is_some()`).
+                                let latent_norm_width = routed_op
+                                    .latent
+                                    .as_ref()
+                                    .filter(|l| l.norm.is_some())
+                                    .map(|l| l.width);
                                 let mut combine_graph = self.device.native_graph();
-                                let combine_hidden_in = if routed_op.shared.is_some() {
-                                    Some(
-                                        GraphDraft::port(
-                                            &mut combine_graph,
-                                            Element::f32(),
-                                            &[&rows_dim, &hidden_dim],
+                                let combine_hidden_in =
+                                    if latent_norm_width.is_none() && routed_op.shared.is_some() {
+                                        Some(
+                                            GraphDraft::port(
+                                                &mut combine_graph,
+                                                Element::f32(),
+                                                &[&rows_dim, &hidden_dim],
+                                            )
+                                            .map_err(|e| e.to_string())?,
                                         )
-                                        .map_err(|e| e.to_string())?,
-                                    )
-                                } else {
-                                    None
-                                };
+                                    } else {
+                                        None
+                                    };
                                 let mut combine_split = SplitPorts::of(
                                     &mut combine_graph,
                                     RunStage::Combine,
@@ -10319,29 +10869,38 @@ impl ShardedRank {
                                     parks: &mut combine_parks,
                                     unified: None,
                                 });
-                                let (combine_output, _) =
-                                    operators::routed::graph::general_routed(
-                                        &mut combine_graph,
-                                        gen_kernels.into(),
-                                        combine_bank,
-                                        &g_topo,
-                                        &g_nums,
-                                        planned,
-                                        ffn_scope,
-                                        &mut combine_weights,
-                                        &mut combine_consts,
-                                        combine_residual,
-                                        operators::routed::graph::RoutedSum::Branch,
-                                        &rows_dim,
-                                        seismic::Argument::from(eps),
-                                        Some(combine_split.split()),
-                                        None,
-                                    )
-                                    .map_err(|e| {
-                                        format!(
-                                            "block {block_idx} grouped general routed combine: {e}"
+                                let (combine_output, _) = operators::routed::graph::general_routed(
+                                    &mut combine_graph,
+                                    gen_kernels.into(),
+                                    combine_bank,
+                                    &g_topo,
+                                    &g_nums,
+                                    planned,
+                                    ffn_scope,
+                                    &mut combine_weights,
+                                    &mut combine_consts,
+                                    if latent_norm_width.is_some() {
+                                        None
+                                    } else {
+                                        combine_residual
+                                    },
+                                    if latent_norm_width.is_some() {
+                                        operators::routed::graph::RoutedTarget::LatentPartial
+                                    } else {
+                                        operators::routed::graph::RoutedTarget::Full(
+                                            operators::routed::graph::RoutedSum::Branch,
                                         )
-                                    })?;
+                                    },
+                                    &rows_dim,
+                                    seismic::Argument::from(eps),
+                                    operators::routed::graph::GeneralRoutedOptions {
+                                        split: Some(combine_split.split()),
+                                        ..Default::default()
+                                    },
+                                )
+                                .map_err(|e| {
+                                    format!("block {block_idx} grouped general routed combine: {e}")
+                                })?;
                                 combine_graph
                                     .export(&combine_output)
                                     .map_err(|e| e.to_string())?;
@@ -10365,9 +10924,19 @@ impl ShardedRank {
                                 else {
                                     unreachable!("Combine SplitBuild yields SplitPorts::Back");
                                 };
+                                let latent_finish_spec = latent_norm_width.map(|lw| {
+                                    (
+                                        gen_kernels,
+                                        g_topo,
+                                        g_nums,
+                                        lw,
+                                        routed_op.shared.is_some(),
+                                    )
+                                });
 
                                 (
                                     front_stage,
+                                    front_shortcut_in,
                                     front_crossing,
                                     shared_input_out,
                                     f_tap_out,
@@ -10378,12 +10947,40 @@ impl ShardedRank {
                                     combine_hidden_in,
                                     combine_back_ports,
                                     combine_output,
+                                    latent_finish_spec,
                                 )
                             }
                             _ => unreachable!(),
                         };
 
-                        let hc_join = if let Some(geom) = streams_geom {
+                        let hc_join = if let Some((
+                            gen_kernels,
+                            g_topo,
+                            g_nums,
+                            latent_width,
+                            has_shared,
+                        )) = latent_finish_spec
+                        {
+                            Some(self.build_latent_finish_graph(
+                                &graph_charges,
+                                streams_geom,
+                                block_handle.streams.as_ref(),
+                                gen_kernels,
+                                &g_topo,
+                                &g_nums,
+                                planned,
+                                ffn_scope,
+                                rows,
+                                hidden,
+                                latent_width,
+                                eps,
+                                has_shared,
+                                submission,
+                                &family_constants,
+                                &mut const_cache,
+                                &mut all_constants,
+                            )?)
+                        } else if let Some(geom) = streams_geom {
                             let s_kernels =
                                 block_handle.streams.as_ref().expect("streams kernels");
                             Some(self.build_hc_join_graph(
@@ -10453,6 +11050,7 @@ impl ShardedRank {
                                 front: front_stage,
                                 front_hidden_in: f_hidden_port,
                                 front_pre_in: f_pre_in,
+                                front_shortcut_in,
                                 front_crossing,
                                 shared_input_out,
                                 tap_out: f_tap_out,
@@ -10479,6 +11077,9 @@ impl ShardedRank {
                         block_handle.output_scales.feed_forward,
                     );
                     let mut f_post_norm: Option<ShardedPostNormGraph<()>> = None;
+                    let mut f_latent_finish: Option<ShardedHcJoinGraph<()>> = None;
+                    let mut f_shortcut_in: Option<NativePort> = None;
+                    let mut f_shared_input_out: Option<WorkflowTensor> = None;
                     let mut f_media_mask_port: Option<NativePort> = None;
                     let (raw_output, f_sharded, f_step_inputs) = match (&ffn_sub.op, ffn_kernels) {
                         (
@@ -10943,28 +11544,83 @@ impl ShardedRank {
                                         .map_err(|e| e.to_string())?,
                                 );
                             }
-                            let (f_out, step_inputs) =
-                                operators::routed::graph::general_routed_with_probe(
-                                    &mut f_graph,
-                                    gen_kernels.into(),
-                                    bank,
+                            if routed_op.routed_input.is_some() {
+                                f_shortcut_in = Some(
+                                    GraphDraft::port(
+                                        &mut f_graph,
+                                        Element::f32(),
+                                        &[&rows_dim, &hidden_dim],
+                                    )
+                                    .map_err(|e| e.to_string())?,
+                                );
+                            }
+                            let latent_norm_width = sharded_out
+                                .then(|| {
+                                    routed_op
+                                        .latent
+                                        .as_ref()
+                                        .filter(|l| l.norm.is_some())
+                                        .map(|l| l.width)
+                                })
+                                .flatten();
+                            let routed_target = if latent_norm_width.is_some() {
+                                operators::routed::graph::RoutedTarget::LatentPartial
+                            } else {
+                                operators::routed::graph::RoutedTarget::Full(sum_mode)
+                            };
+                            let (f_out, step_inputs) = operators::routed::graph::general_routed(
+                                &mut f_graph,
+                                gen_kernels.into(),
+                                bank,
+                                &g_topo,
+                                &g_nums,
+                                planned,
+                                ffn_scope,
+                                &mut f_weights,
+                                &mut f_consts,
+                                Some(&f_input_tensor),
+                                routed_target,
+                                &rows_dim,
+                                seismic::Argument::from(eps),
+                                operators::routed::graph::GeneralRoutedOptions {
+                                    input: operators::routed::graph::RoutedInput::from_shortcut(
+                                        f_shortcut_in.as_ref().map(|p| p.tensor()),
+                                    ),
+                                    owned,
+                                    probe: probe_hook,
+                                    probe_out: Some(&mut built_probe),
+                                    media_mask: f_media_mask_port.as_ref().map(|p| p.tensor()),
+                                    ..Default::default()
+                                },
+                            )
+                            .map_err(|e| format!("block {block_idx} general routed graph: {e}"))?;
+                            if let Some(latent_width) = latent_norm_width {
+                                if streams_geom.is_some() && routed_op.shared.is_some() {
+                                    f_graph
+                                        .export(&f_input_tensor)
+                                        .map_err(|e| e.to_string())?;
+                                    f_shared_input_out = Some(f_input_tensor.clone());
+                                }
+                                f_latent_finish = Some(self.build_latent_finish_graph(
+                                    &graph_charges,
+                                    streams_geom,
+                                    block_handle.streams.as_ref(),
+                                    gen_kernels,
                                     &g_topo,
                                     &g_nums,
                                     planned,
                                     ffn_scope,
-                                    &mut f_weights,
-                                    &mut f_consts,
-                                    Some(&f_input_tensor),
-                                    sum_mode,
-                                    &rows_dim,
-                                    seismic::Argument::from(eps),
-                                    None,
-                                    owned,
-                                    probe_hook,
-                                    Some(&mut built_probe),
-                                    f_media_mask_port.as_ref().map(|p| p.tensor()),
-                                )
-                                .map_err(|e| format!("block {block_idx} general routed graph: {e}"))?;
+                                    rows,
+                                    hidden,
+                                    latent_width,
+                                    eps,
+                                    routed_op.shared.is_some(),
+                                    submission,
+                                    &family_constants,
+                                    &mut const_cache,
+                                    &mut all_constants,
+                                )?);
+                            }
                             if let Some(rp) = built_probe {
                                 router_probe_ports = Some(ShardedFfnRouterProbe {
                                     selected: routed_op.selected,
@@ -11094,7 +11750,9 @@ impl ShardedRank {
                     // and build a post-AllReduce `hc_join` graph; if replicated and its output
                     // entry did not already fuse `Join::streams` (i.e. `GeneralRouted` branch),
                     // run `stream_join` inline in this graph with zero collectives.
-                    let (f_output, f_hc_join) = if let Some(geom) = streams_geom {
+                    let (f_output, f_hc_join) = if let Some(latent_finish) = f_latent_finish {
+                        (raw_output, Some(latent_finish))
+                    } else if let Some(geom) = streams_geom {
                         let s_kernels = block_handle.streams.as_ref().expect("streams kernels");
                         if f_sharded {
                             let hc_join = self.build_hc_join_graph(
@@ -11134,8 +11792,12 @@ impl ShardedRank {
                         f_graph.export(p).map_err(|e| e.to_string())?;
                     }
                     let f_tap_out = if draft_low_rank_taps.contains(&(block_u32, 1)) {
-                        f_graph.export(&f_input_tensor).map_err(|e| e.to_string())?;
-                        Some(f_input_tensor)
+                        if let Some(existing) = &f_shared_input_out {
+                            Some(existing.clone())
+                        } else {
+                            f_graph.export(&f_input_tensor).map_err(|e| e.to_string())?;
+                            Some(f_input_tensor)
+                        }
                     } else {
                         None
                     };
@@ -11207,8 +11869,10 @@ impl ShardedRank {
                         outputs: None,
                         hidden_in: f_hidden_port,
                         pre_in: f_pre_in,
+                        shortcut_in: f_shortcut_in,
                         output: f_output,
                         join_out: f_join_out,
+                        shared_input_out: f_shared_input_out,
                         pre_out: f_pre_out,
                         tap_out: f_tap_out,
                         hc_join: f_hc_join,
@@ -12221,6 +12885,7 @@ fn queue_whole_ffn_with_probe(
     rows: u64,
     ffn_in: &Tensor,
     pre_in_val: Option<&Tensor>,
+    shortcut_in_val: Option<&Tensor>,
     bar_ffn_out_buf: Option<&Tensor>,
     bank_step_seq: Option<u64>,
     mut committed_flights: Option<&mut Vec<(usize, u64)>>,
@@ -12229,6 +12894,13 @@ fn queue_whole_ffn_with_probe(
     pending_captures: &mut Vec<PendingRankRouterCapture>,
     seq: &mut NativeGraphSequence,
 ) -> Result<WholeFfnLaunchOutputs, String> {
+    let is_routed_layer = rank
+        .definition
+        .decoder
+        .blocks
+        .get(layer_idx)
+        .and_then(|b| b.sublayers.get(1))
+        .is_some_and(|s| operators::routed::routed_ffn(&s.op).is_some());
     let (sharded_layer, probe_selected, has_forced_routes, has_forced_scores) = {
         let g = rank.graphs_at_mut(loc);
         let ShardedFfnGraph::Whole(ffn) =
@@ -12254,6 +12926,28 @@ fn queue_whole_ffn_with_probe(
     }
 
     let (effective_in, pre_tap, forced_routes_t, forced_scores_t) = if let Some(p_cfg) = probe {
+        if p_cfg.capture && is_routed_layer && probe_selected.is_none() {
+            return Err(format!(
+                "rank {} layer {layer_idx}: router probe requested capture, but routed FFN graph has no router_probe ports",
+                rank.rank
+            ));
+        }
+        let wants_force_routes = (is_routed_layer && p_cfg.force_routes_mask.includes(layer_idx))
+            || p_cfg.forced_routes.contains_key(&layer_idx);
+        if wants_force_routes && !has_forced_routes {
+            return Err(format!(
+                "rank {} layer {layer_idx}: router probe requested forced routes, but FFN graph has no forced_routes_in port",
+                rank.rank
+            ));
+        }
+        let wants_force_scores = (is_routed_layer && p_cfg.force_scores_mask.includes(layer_idx))
+            || p_cfg.forced_scores.contains_key(&layer_idx);
+        if wants_force_scores && !has_forced_scores {
+            return Err(format!(
+                "rank {} layer {layer_idx}: router probe requested forced scores, but FFN graph has no forced_scores_in port",
+                rank.rank
+            ));
+        }
         let effective_in = match &p_cfg.override_ffn_input {
             Some((target_layer, host_f32)) if *target_layer == layer_idx => {
                 let expected: usize = ffn_in
@@ -12360,6 +13054,14 @@ fn queue_whole_ffn_with_probe(
             .set(charges, p_port, p_val)
             .map_err(|e| format!("bind ffn pre: {e}"))?;
     }
+    if let Some(s_port) = &ffn.shortcut_in {
+        let s_val = shortcut_in_val.ok_or_else(|| {
+            format!("rank {rank_idx} layer {layer_idx}: missing FFN shortcut input tensor")
+        })?;
+        bindings
+            .set(charges, s_port, s_val)
+            .map_err(|e| format!("bind ffn shortcut: {e}"))?;
+    }
     if let Some(rp) = &ffn.router_probe {
         if let (Some(port), Some(t)) = (&rp.forced_routes_in, &forced_routes_t) {
             bindings
@@ -12422,28 +13124,51 @@ fn queue_whole_ffn_with_probe(
         return Err("ffn graph did not export output".into());
     };
     let join_t = ffn.join_out.as_ref().and_then(|j| out.exported(j));
+    let shared_input_t = ffn.shared_input_out.as_ref().and_then(|s| out.exported(s));
     let pre_t = ffn.pre_out.as_ref().and_then(|p| out.exported(p));
     let tap_t = ffn.tap_out.as_ref().and_then(|t| out.exported(t));
     if let Some(p_cfg) = probe {
-        if p_cfg.capture {
-            if let Some(rp) = &ffn.router_probe {
-                let routes_t = rp.routes_out.as_ref().and_then(|wt| out.exported(wt));
-                let scores_t = rp.scores_out.as_ref().and_then(|wt| out.exported(wt));
-                if let Some(rt) = &routes_t {
-                    retained_tensors.push(rt.clone());
-                }
-                if let Some(st) = &scores_t {
-                    retained_tensors.push(st.clone());
-                }
-                pending_captures.push(PendingRankRouterCapture {
-                    layer_index: layer_idx,
-                    rank: rank_idx,
-                    selected: rp.selected,
-                    pre_tap,
-                    routes: routes_t,
-                    scores: scores_t,
-                });
-            }
+        if p_cfg.capture && is_routed_layer {
+            let Some(rp) = &ffn.router_probe else {
+                cancel_reserved(reserved_gen);
+                return Err(format!(
+                    "rank {rank_idx} layer {layer_idx}: router probe capture requested on routed FFN without router_probe ports"
+                ));
+            };
+            let Some(routes_wt) = rp.routes_out.as_ref() else {
+                cancel_reserved(reserved_gen);
+                return Err(format!(
+                    "rank {rank_idx} layer {layer_idx}: router probe capture missing routes_out tensor"
+                ));
+            };
+            let Some(scores_wt) = rp.scores_out.as_ref() else {
+                cancel_reserved(reserved_gen);
+                return Err(format!(
+                    "rank {rank_idx} layer {layer_idx}: router probe capture missing scores_out tensor"
+                ));
+            };
+            let Some(rt) = out.exported(routes_wt) else {
+                cancel_reserved(reserved_gen);
+                return Err(format!(
+                    "rank {rank_idx} layer {layer_idx}: router probe graph did not export routes_out"
+                ));
+            };
+            let Some(st) = out.exported(scores_wt) else {
+                cancel_reserved(reserved_gen);
+                return Err(format!(
+                    "rank {rank_idx} layer {layer_idx}: router probe graph did not export scores_out"
+                ));
+            };
+            retained_tensors.push(rt.clone());
+            retained_tensors.push(st.clone());
+            pending_captures.push(PendingRankRouterCapture {
+                layer_index: layer_idx,
+                rank: rank_idx,
+                selected: rp.selected,
+                pre_tap,
+                routes: Some(rt),
+                scores: Some(st),
+            });
         }
     }
     let sharded = ffn.sharded;
@@ -12464,6 +13189,7 @@ fn queue_whole_ffn_with_probe(
         output: out_t,
         sharded,
         join: join_t,
+        shared_input: shared_input_t,
         pre: pre_t,
         tap: tap_t,
     })
@@ -12524,14 +13250,26 @@ fn finalize_router_captures(
     for (layer_index, (selected, mut entries)) in by_layer {
         entries.sort_by_key(|e| e.rank);
         let k_usize = selected as usize;
+        let mut pre_tap_width = hidden_usize;
         let mut ranks = Vec::with_capacity(entries.len());
         for entry in entries {
             let pre_ffn_residual = match &entry.pre_tap {
-                Some(t) => read_f32(
-                    t,
-                    rows_usize * hidden_usize,
-                    &format!("layer {layer_index} rank {} pre_ffn_residual", entry.rank),
-                )?,
+                Some(t) => {
+                    let elems: usize = t
+                        .extents()
+                        .iter()
+                        .copied()
+                        .map(|d| d as usize)
+                        .product();
+                    if rows_usize > 0 && elems % rows_usize == 0 {
+                        pre_tap_width = elems / rows_usize;
+                    }
+                    read_f32(
+                        t,
+                        elems,
+                        &format!("layer {layer_index} rank {} pre_ffn_residual", entry.rank),
+                    )?
+                }
                 None => Vec::new(),
             };
             let routes = match &entry.routes {
@@ -12560,7 +13298,7 @@ fn finalize_router_captures(
         out.push(LayerRouterCapture {
             layer_index,
             rows: rows_usize,
-            hidden: hidden_usize,
+            hidden: pre_tap_width,
             selected: k_usize,
             ranks,
         });
@@ -13326,7 +14064,7 @@ fn queue_whole_step_standard_rank(
 
     // All L layers with inline barrier ops.
     for layer_idx in 0..num_layers {
-        let (partial_ptr, attn_join_t) = match &mut g.layers[layer_idx].mixer {
+        let (partial_ptr, attn_join_t, shortcut_t) = match &mut g.layers[layer_idx].mixer {
             ShardedMixerGraph::Attention {
                 block_index,
                 sharded,
@@ -13342,6 +14080,7 @@ fn queue_whole_step_standard_rank(
                 partial_out,
                 join_out,
                 pre_out,
+                shortcut_out,
                 tap_out: _,
                 hc_join: _,
                 post_norm: _,
@@ -13381,17 +14120,18 @@ fn queue_whole_step_standard_rank(
                     .exported(partial_out)
                     .ok_or("mixer graph did not export partial")?;
                 let jt = join_out.as_ref().and_then(|j| out.exported(j));
+                let st = shortcut_out.as_ref().and_then(|s| out.exported(s));
                 if let Some(p_out) = pre_out {
                     pre_t = out.exported(p_out);
                 }
                 *outputs = Some(out);
                 if *sharded {
                     let ptr = part_t.device_address();
-                    (Some(ptr), jt)
+                    (Some(ptr), jt, st)
                 } else {
                     residual_ptr = part_t.device_address();
                     residual_t = part_t;
-                    (None, None)
+                    (None, None, st)
                 }
             }
             ShardedMixerGraph::Recurrent {
@@ -13408,6 +14148,7 @@ fn queue_whole_step_standard_rank(
                 hidden_out,
                 join_out,
                 pre_out,
+                shortcut_out,
                 tap_out: _,
                 hc_join: _,
             } => {
@@ -13448,21 +14189,22 @@ fn queue_whole_step_standard_rank(
                     .exported(hidden_out)
                     .ok_or("recurrent graph did not export hidden")?;
                 let jt = join_out.as_ref().and_then(|j| out.exported(j));
+                let st = shortcut_out.as_ref().and_then(|s| out.exported(s));
                 if let Some(p_out) = pre_out {
                     pre_t = out.exported(p_out);
                 }
                 if *sharded {
                     let ptr = next_res.device_address();
                     *outputs = Some(out);
-                    (Some(ptr), jt)
+                    (Some(ptr), jt, st)
                 } else {
                     residual_ptr = next_res.device_address();
                     residual_t = next_res;
                     *outputs = Some(out);
-                    (None, None)
+                    (None, None, st)
                 }
             }
-            ShardedMixerGraph::BlockAttention => (None, None),
+            ShardedMixerGraph::BlockAttention => (None, None, None),
         };
 
         if let Some(p_ptr) = partial_ptr {
@@ -13494,24 +14236,15 @@ fn queue_whole_step_standard_rank(
             }
             *barrier_idx += 1;
             if let Some(join_g) = g.layers[layer_idx].mixer.hc_join_mut() {
-                let jt = attn_join_t.as_ref().expect("mixer join tensor");
-                let mut b = join_g.bound.bindings();
-                b.set(&rank.charges, &join_g.streams_in, &residual_t)
-                    .map_err(|e| format!("bind mixer hc_join streams: {e}"))?;
-                b.set(&rank.charges, &join_g.join_in, jt)
-                    .map_err(|e| format!("bind mixer hc_join values: {e}"))?;
-                let os = join_g.outputs.take().expect("hc_join outputs");
-                let out = join_g
-                    .slot
-                    .attach(b, os)
-                    .map_err(|e| format!("attach mixer hc_join: {e}"))?
-                    .queue(seq)
-                    .map_err(|e| format!("queue mixer hc_join: {e}"))?;
-                residual_t = out
-                    .exported(&join_g.streams_out)
-                    .ok_or("mixer hc_join did not export streams")?;
+                residual_t = join_g.queue_join(
+                    &rank.charges,
+                    &residual_t,
+                    attn_join_t.as_ref(),
+                    None,
+                    seq,
+                    "mixer hc_join",
+                )?;
                 residual_ptr = residual_t.device_address();
-                join_g.outputs = Some(out);
             } else if let Some(pn_g) = g.layers[layer_idx].mixer.post_norm_mut() {
                 residual_t = queue_post_norm(
                     &rank.charges,
@@ -13535,6 +14268,14 @@ fn queue_whole_step_standard_rank(
                     .set(&rank.charges, p_port, p_val)
                     .map_err(|e| format!("bind ffn pre: {e}"))?;
             }
+            if let Some(s_port) = &ffn.shortcut_in {
+                let s_val = shortcut_t.as_ref().ok_or_else(|| {
+                    format!("rank {r_idx} layer {layer_idx}: missing FFN shortcut tensor")
+                })?;
+                bindings
+                    .set(&rank.charges, s_port, s_val)
+                    .map_err(|e| format!("bind ffn shortcut: {e}"))?;
+            }
             let out_slot = ffn.outputs.take().expect("ffn outputs available");
             let out = ffn
                 .slot
@@ -13546,6 +14287,7 @@ fn queue_whole_step_standard_rank(
                 .exported(&ffn.output)
                 .ok_or("ffn graph did not export output")?;
             let ffn_join_t = ffn.join_out.as_ref().and_then(|j| out.exported(j));
+            let ffn_shared_in_t = ffn.shared_input_out.as_ref().and_then(|s| out.exported(s));
             if let Some(p_out) = &ffn.pre_out {
                 pre_t = out.exported(p_out);
             }
@@ -13555,7 +14297,13 @@ fn queue_whole_step_standard_rank(
             if is_sharded {
                 let p_ptr = out_t.device_address();
                 let ffn_overwrite = ffn.hc_join.is_some() || ffn.post_norm.is_some();
-                let dst_ptr = if ffn_overwrite {
+                let ffn_ar_elems = ffn
+                    .hc_join
+                    .as_ref()
+                    .map_or(elem_count, |j| j.reduce_elem_count(class_key.rows, elem_count));
+                let dst_ptr = if let Some(j) = &ffn.hc_join {
+                    j.reduce_dst_ptr(hc_red_ptr)
+                } else if ffn_overwrite {
                     hc_red_ptr.expect("reduced_buf for ffn overwrite")
                 } else {
                     residual_ptr
@@ -13569,7 +14317,7 @@ fn queue_whole_step_standard_rank(
                     .barrier_all_reduce_ops(
                         r_idx,
                         *barrier_idx,
-                        elem_count,
+                        ffn_ar_elems,
                         p_ptr,
                         dst_ptr,
                         ffn_ar_mode,
@@ -13580,24 +14328,15 @@ fn queue_whole_step_standard_rank(
                 }
                 *barrier_idx += 1;
                 if let Some(join_g) = &mut ffn.hc_join {
-                    let jt = ffn_join_t.as_ref().expect("ffn join tensor");
-                    let mut b = join_g.bound.bindings();
-                    b.set(&rank.charges, &join_g.streams_in, &residual_t)
-                        .map_err(|e| format!("bind ffn hc_join streams: {e}"))?;
-                    b.set(&rank.charges, &join_g.join_in, jt)
-                        .map_err(|e| format!("bind ffn hc_join values: {e}"))?;
-                    let os = join_g.outputs.take().expect("hc_join outputs");
-                    let out = join_g
-                        .slot
-                        .attach(b, os)
-                        .map_err(|e| format!("attach ffn hc_join: {e}"))?
-                        .queue(seq)
-                        .map_err(|e| format!("queue ffn hc_join: {e}"))?;
-                    residual_t = out
-                        .exported(&join_g.streams_out)
-                        .ok_or("ffn hc_join did not export streams")?;
+                    residual_t = join_g.queue_join(
+                        &rank.charges,
+                        &residual_t,
+                        ffn_join_t.as_ref(),
+                        ffn_shared_in_t.as_ref(),
+                        seq,
+                        "ffn hc_join",
+                    )?;
                     residual_ptr = residual_t.device_address();
-                    join_g.outputs = Some(out);
                 } else if let Some(pn_g) = &mut ffn.post_norm {
                     residual_t = queue_post_norm(
                         &rank.charges,
@@ -14128,6 +14867,7 @@ impl ShardedMeshExecutor {
                         rows,
                         &ffn_in,
                         None,
+                        None,
                         Some(&bar_ffn_out_buf),
                         bank_steps[r_idx].as_ref().map(|s| s.sequence()),
                         Some(&mut rank_flight),
@@ -14163,6 +14903,8 @@ impl ShardedMeshExecutor {
                     layer_idx,
                     rows,
                     &bar_ffn_inputs,
+                    None,
+                    None,
                     None,
                     None,
                     partial_ptrs,
@@ -14314,22 +15056,88 @@ impl ShardedMeshExecutor {
         partial_ptrs: &[u64],
         partial_tensors: &mut [Option<Tensor>],
         joins: &[Option<Tensor>],
+        shared_inputs: Option<&[Option<Tensor>]>,
         hc_red_ptrs: &[u64],
         pending: &mut [Option<NativeGraphSequence>],
         residual_tensors: &mut [Tensor],
         residual_ptrs: &mut [u64],
         completions: &mut Vec<NativeGraphCompletion>,
     ) -> Result<(), String> {
-        let overwrite = is_hc || has_pn;
+        let (has_join, ar_elem_count, has_latent_buf) = {
+            let layer0 = &self.ranks[0]
+                .graphs
+                .get(&class_key)
+                .expect("graphs ensured")
+                .layers[layer_idx];
+            let j = if is_mixer {
+                layer0.mixer.hc_join()
+            } else {
+                layer0.ffn.as_ref().and_then(ShardedFfnGraph::hc_join)
+            };
+            match j {
+                Some(j) => (
+                    true,
+                    j.reduce_elem_count(class_key.rows, elem_count),
+                    j.latent().is_some(),
+                ),
+                None => (false, elem_count, false),
+            }
+        };
+        let overwrite = is_hc || has_join || has_pn;
         let sublayer_label = if is_mixer { "attn" } else { "ffn" };
         {
-            let dst_ptrs: &[u64] = if overwrite {
+            let latent_dst_ptrs: Vec<u64> = if has_latent_buf {
+                self.ranks
+                    .iter()
+                    .map(|r| {
+                        let l = &r
+                            .graphs
+                            .get(&class_key)
+                            .expect("graphs ensured")
+                            .layers[layer_idx];
+                        let j = if is_mixer {
+                            l.mixer.hc_join().expect("join")
+                        } else {
+                            l.ffn
+                                .as_ref()
+                                .and_then(ShardedFfnGraph::hc_join)
+                                .expect("join")
+                        };
+                        j.latent().expect("latent reduction").dst_ptr()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let dst_ptrs: &[u64] = if has_latent_buf {
+                &latent_dst_ptrs
+            } else if overwrite {
                 hc_red_ptrs
             } else {
                 &*residual_ptrs
             };
             let dst_tensors: Vec<&Tensor> = if streams.is_none() {
-                if overwrite {
+                if has_latent_buf {
+                    self.ranks
+                        .iter()
+                        .map(|r| {
+                            let l = &r
+                                .graphs
+                                .get(&class_key)
+                                .expect("graphs ensured")
+                                .layers[layer_idx];
+                            let j = if is_mixer {
+                                l.mixer.hc_join().expect("join")
+                            } else {
+                                l.ffn
+                                    .as_ref()
+                                    .and_then(ShardedFfnGraph::hc_join)
+                                    .expect("join")
+                            };
+                            j.latent().expect("latent reduction").dst_tensor()
+                        })
+                        .collect()
+                } else if overwrite {
                     self.ranks
                         .iter()
                         .map(|r| {
@@ -14364,7 +15172,7 @@ impl ShardedMeshExecutor {
                 use_copy_engine,
                 copy_engine_used,
                 completions,
-                elem_count,
+                ar_elem_count,
                 partial_ptrs,
                 partial_tensors,
                 dst_ptrs,
@@ -14373,7 +15181,8 @@ impl ShardedMeshExecutor {
                 &format!("layer {layer_idx} {sublayer_label} AllReduce"),
             )?;
         }
-        if is_hc {
+        if has_join {
+            let join_label = format!("{sublayer_label} hc_join");
             for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
                 let g = rank.graphs.get_mut(&class_key).expect("graphs ensured");
                 let join_g = if is_mixer {
@@ -14385,33 +15194,18 @@ impl ShardedMeshExecutor {
                         .and_then(ShardedFfnGraph::hc_join_mut)
                 };
                 if let Some(join_g) = join_g {
-                    let jt = joins[r_idx]
-                        .as_ref()
-                        .ok_or_else(|| format!("missing {sublayer_label} join tensor"))?;
                     let seq = pending[r_idx]
                         .get_or_insert_with(|| rank.device.native_sequence(NativeQueue::Compute));
-                    let mut b = join_g.bound.bindings();
-                    b.set(
+                    let next_res = join_g.queue_join(
                         &rank.charges,
-                        &join_g.streams_in,
                         &residual_tensors[r_idx],
-                    )
-                    .map_err(|e| format!("bind {sublayer_label} hc_join streams: {e}"))?;
-                    b.set(&rank.charges, &join_g.join_in, jt)
-                        .map_err(|e| format!("bind {sublayer_label} hc_join values: {e}"))?;
-                    let os = join_g.outputs.take().expect("hc_join outputs");
-                    let out = join_g
-                        .slot
-                        .attach(b, os)
-                        .map_err(|e| format!("attach {sublayer_label} hc_join: {e}"))?
-                        .queue(seq)
-                        .map_err(|e| format!("queue {sublayer_label} hc_join: {e}"))?;
-                    let next_res = out
-                        .exported(&join_g.streams_out)
-                        .ok_or_else(|| format!("{sublayer_label} hc_join did not export streams"))?;
+                        joins[r_idx].as_ref(),
+                        shared_inputs.and_then(|s| s[r_idx].as_ref()),
+                        seq,
+                        &join_label,
+                    )?;
                     residual_ptrs[r_idx] = next_res.device_address();
                     residual_tensors[r_idx] = next_res;
-                    join_g.outputs = Some(out);
                 }
             }
         } else if has_pn {
@@ -14551,9 +15345,10 @@ impl ShardedMeshExecutor {
                             next_bank_buf: &g.next_bank_buf,
                         };
                         let layer_graph = &mut g.layers[layer_idx];
-                        move || -> (RankSubmitDelta, Option<Tensor>, Result<(), String>) {
+                        move || -> (RankSubmitDelta, Option<Tensor>, Option<Tensor>, Result<(), String>) {
                             let mut delta = RankSubmitDelta::default();
                             let mut attn_join = None;
+                            let mut shortcut = None;
                             if let Err(e) = queue_rank_mixer_layer(
                                 r_idx,
                                 device,
@@ -14567,13 +15362,15 @@ impl ShardedMeshExecutor {
                                 res_ptr,
                                 pre_t,
                                 &mut attn_join,
+                                &mut shortcut,
                                 part_ptr,
                                 part_t,
                                 need_partial_tensor,
                             ) {
-                                return (delta, None, Err(e));
+                                return (delta, None, None, Err(e));
                             }
                             let mut ffn_join = None;
+                            let mut ffn_shared_in = None;
                             if let Some(is_sharded) = ffn_sharded {
                                 let seq = pend.get_or_insert_with(|| {
                                     device.native_sequence(NativeQueue::Compute)
@@ -14583,6 +15380,7 @@ impl ShardedMeshExecutor {
                                 else {
                                     return (
                                         delta,
+                                        None,
                                         None,
                                         Err(format!(
                                             "rank {r_idx} layer {layer_idx}: unexpected GroupedStreamed FFN"
@@ -14597,13 +15395,15 @@ impl ShardedMeshExecutor {
                                     rows,
                                     res_t,
                                     pre_t.as_ref(),
+                                    shortcut.as_ref(),
                                     step_seq,
                                     seq,
                                 ) {
                                     Ok(out) => out,
-                                    Err(e) => return (delta, None, Err(e)),
+                                    Err(e) => return (delta, None, None, Err(e)),
                                 };
                                 ffn_join = ffn_out.join;
+                                ffn_shared_in = ffn_out.shared_input;
                                 if let Some(p_out) = ffn_out.pre {
                                     *pre_t = Some(p_out);
                                 }
@@ -14624,23 +15424,25 @@ impl ShardedMeshExecutor {
                                         bank,
                                         flight_gen,
                                     ) {
-                                        return (delta, None, Err(e));
+                                        return (delta, None, None, Err(e));
                                     }
                                 }
                             }
-                            (delta, ffn_join, Ok(()))
+                            (delta, ffn_join, ffn_shared_in, Ok(()))
                         }
                     },
                 )
                 .collect();
             let outcomes = pool.run_scoped(tasks);
             let mut ffn_joins: Vec<Option<Tensor>> = Vec::with_capacity(p);
+            let mut ffn_shared_inputs: Vec<Option<Tensor>> = Vec::with_capacity(p);
             let mut first_err: Option<String> = None;
             for outcome in outcomes {
                 match outcome {
-                    Ok((delta, join_t, res)) => {
+                    Ok((delta, join_t, shared_t, res)) => {
                         delta.merge_into(completions, queued_ngram_reads, any_unfenced);
                         ffn_joins.push(join_t);
+                        ffn_shared_inputs.push(shared_t);
                         if let Err(e) = res {
                             if first_err.is_none() {
                                 first_err = Some(e);
@@ -14650,6 +15452,7 @@ impl ShardedMeshExecutor {
                     Err(panic_msg) => {
                         *any_unfenced = true;
                         ffn_joins.push(None);
+                        ffn_shared_inputs.push(None);
                         if first_err.is_none() {
                             first_err = Some(panic_msg);
                         }
@@ -14673,6 +15476,7 @@ impl ShardedMeshExecutor {
                     partial_ptrs,
                     partial_tensors,
                     &ffn_joins,
+                    Some(&ffn_shared_inputs),
                     hc_red_ptrs,
                     pending,
                     residual_tensors,
@@ -14729,9 +15533,10 @@ impl ShardedMeshExecutor {
                             next_bank_buf: &g.next_bank_buf,
                         };
                         let mixer = &mut g.layers[layer_idx].mixer;
-                        move || -> (RankSubmitDelta, Option<Tensor>, Result<(), String>) {
+                        move || -> (RankSubmitDelta, Option<Tensor>, Option<Tensor>, Result<(), String>) {
                             let mut delta = RankSubmitDelta::default();
                             let mut attn_join = None;
+                            let mut shortcut = None;
                             if let Err(e) = queue_rank_mixer_layer(
                                 r_idx,
                                 device,
@@ -14745,11 +15550,12 @@ impl ShardedMeshExecutor {
                                 res_ptr,
                                 pre_t,
                                 &mut attn_join,
+                                &mut shortcut,
                                 part_ptr,
                                 part_t,
                                 need_partial_tensor,
                             ) {
-                                return (delta, None, Err(e));
+                                return (delta, None, None, Err(e));
                             }
                             let res = submit_pending_rank_sequence_delta(
                                 pend,
@@ -14758,19 +15564,21 @@ impl ShardedMeshExecutor {
                                 None,
                                 None,
                             );
-                            (delta, attn_join, res)
+                            (delta, attn_join, shortcut, res)
                         }
                     },
                 )
                 .collect();
             let mixer_outcomes = pool.run_scoped(mixer_tasks);
             let mut attn_joins: Vec<Option<Tensor>> = Vec::with_capacity(p);
+            let mut attn_shortcuts: Vec<Option<Tensor>> = Vec::with_capacity(p);
             let mut first_err: Option<String> = None;
             for outcome in mixer_outcomes {
                 match outcome {
-                    Ok((delta, join_t, res)) => {
+                    Ok((delta, join_t, shortcut_t, res)) => {
                         delta.merge_into(completions, queued_ngram_reads, any_unfenced);
                         attn_joins.push(join_t);
+                        attn_shortcuts.push(shortcut_t);
                         if let Err(e) = res {
                             if first_err.is_none() {
                                 first_err = Some(e);
@@ -14780,6 +15588,7 @@ impl ShardedMeshExecutor {
                     Err(panic_msg) => {
                         *any_unfenced = true;
                         attn_joins.push(None);
+                        attn_shortcuts.push(None);
                         if first_err.is_none() {
                             first_err = Some(panic_msg);
                         }
@@ -14802,6 +15611,7 @@ impl ShardedMeshExecutor {
                 partial_ptrs,
                 partial_tensors,
                 &attn_joins,
+                None,
                 hc_red_ptrs,
                 pending,
                 residual_tensors,
@@ -14829,22 +15639,29 @@ impl ShardedMeshExecutor {
                     .zip(partial_ptrs.iter_mut())
                     .zip(partial_tensors.iter_mut())
                     .zip(step_seqs.into_iter())
+                    .zip(attn_shortcuts.into_iter())
                     .map(
                         |(
                             (
                                 (
                                     (
                                         (
-                                            (((rank, pend), pend_ngrams), res_t),
-                                            res_ptr,
+                                            (
+                                                (
+                                                    ((rank, pend), pend_ngrams),
+                                                    res_t,
+                                                ),
+                                                res_ptr,
+                                            ),
+                                            pre_t,
                                         ),
-                                        pre_t,
+                                        part_ptr,
                                     ),
-                                    part_ptr,
+                                    part_t,
                                 ),
-                                part_t,
+                                step_seq,
                             ),
-                            step_seq,
+                            shortcut_t,
                         )| {
                             let r_idx = rank.rank;
                             let device = &rank.device;
@@ -14856,7 +15673,7 @@ impl ShardedMeshExecutor {
                                 .expect("graphs ensured")
                                 .layers[layer_idx]
                                 .ffn;
-                            move || -> (RankSubmitDelta, Option<Tensor>, Result<(), String>) {
+                            move || -> (RankSubmitDelta, Option<Tensor>, Option<Tensor>, Result<(), String>) {
                                 let mut delta = RankSubmitDelta::default();
                                 let seq = pend.get_or_insert_with(|| {
                                     device.native_sequence(NativeQueue::Compute)
@@ -14866,6 +15683,7 @@ impl ShardedMeshExecutor {
                                 else {
                                     return (
                                         delta,
+                                        None,
                                         None,
                                         Err(format!(
                                             "rank {r_idx} layer {layer_idx}: unexpected GroupedStreamed FFN"
@@ -14880,13 +15698,15 @@ impl ShardedMeshExecutor {
                                     rows,
                                     res_t,
                                     pre_t.as_ref(),
+                                    shortcut_t.as_ref(),
                                     step_seq,
                                     seq,
                                 ) {
                                     Ok(out) => out,
-                                    Err(e) => return (delta, None, Err(e)),
+                                    Err(e) => return (delta, None, None, Err(e)),
                                 };
                                 let ffn_join = ffn_out.join;
+                                let ffn_shared_in = ffn_out.shared_input;
                                 if let Some(p_out) = ffn_out.pre {
                                     *pre_t = Some(p_out);
                                 }
@@ -14907,22 +15727,24 @@ impl ShardedMeshExecutor {
                                         bank,
                                         flight_gen,
                                     ) {
-                                        return (delta, None, Err(e));
+                                        return (delta, None, None, Err(e));
                                     }
                                 }
-                                (delta, ffn_join, Ok(()))
+                                (delta, ffn_join, ffn_shared_in, Ok(()))
                             }
                         },
                     )
                     .collect();
                 let ffn_outcomes = pool.run_scoped(ffn_tasks);
                 let mut ffn_joins: Vec<Option<Tensor>> = Vec::with_capacity(p);
+                let mut ffn_shared_inputs: Vec<Option<Tensor>> = Vec::with_capacity(p);
                 let mut first_err: Option<String> = None;
                 for outcome in ffn_outcomes {
                     match outcome {
-                        Ok((delta, join_t, res)) => {
+                        Ok((delta, join_t, shared_t, res)) => {
                             delta.merge_into(completions, queued_ngram_reads, any_unfenced);
                             ffn_joins.push(join_t);
+                            ffn_shared_inputs.push(shared_t);
                             if let Err(e) = res {
                                 if first_err.is_none() {
                                     first_err = Some(e);
@@ -14932,6 +15754,7 @@ impl ShardedMeshExecutor {
                         Err(panic_msg) => {
                             *any_unfenced = true;
                             ffn_joins.push(None);
+                            ffn_shared_inputs.push(None);
                             if first_err.is_none() {
                                 first_err = Some(panic_msg);
                             }
@@ -14955,6 +15778,7 @@ impl ShardedMeshExecutor {
                         partial_ptrs,
                         partial_tensors,
                         &ffn_joins,
+                        Some(&ffn_shared_inputs),
                         hc_red_ptrs,
                         pending,
                         residual_tensors,
@@ -15019,6 +15843,7 @@ impl ShardedMeshExecutor {
         }
 
         let mut attn_joins: Vec<Option<Tensor>> = vec![None; p];
+        let mut mixer_shortcuts: Vec<Option<Tensor>> = vec![None; p];
         for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
             let adv_bindings = advance.bindings(r_idx);
             let mixer_tap = {
@@ -15047,6 +15872,7 @@ impl ShardedMeshExecutor {
                     &mut residual_ptrs[r_idx],
                     &mut pre_tensors[r_idx],
                     &mut attn_joins[r_idx],
+                    &mut mixer_shortcuts[r_idx],
                     &mut partial_ptrs[r_idx],
                     &mut partial_tensors[r_idx],
                     need_partial_tensor,
@@ -15093,6 +15919,7 @@ impl ShardedMeshExecutor {
                 partial_ptrs,
                 partial_tensors,
                 &attn_joins,
+                None,
                 hc_red_ptrs,
                 pending,
                 residual_tensors,
@@ -15118,6 +15945,7 @@ impl ShardedMeshExecutor {
         }
         if let Some(is_sharded) = ffn_sharded {
             let mut ffn_joins: Vec<Option<Tensor>> = vec![None; p];
+            let mut ffn_shared_inputs: Vec<Option<Tensor>> = vec![None; p];
             if ffn_grouped {
                 let mut rank0_grouped_tap =
                     (is_low_rank_hc && wants_ffn_tap).then_some(&mut *sublayer_taps);
@@ -15128,7 +15956,9 @@ impl ShardedMeshExecutor {
                     rows,
                     residual_tensors,
                     Some(pre_tensors),
+                    Some(&mixer_shortcuts),
                     Some(&mut ffn_joins),
+                    Some(&mut ffn_shared_inputs),
                     partial_ptrs,
                     if streams.is_none() {
                         Some(partial_tensors)
@@ -15157,6 +15987,7 @@ impl ShardedMeshExecutor {
                         rows,
                         &residual_tensors[r_idx],
                         pre_tensors[r_idx].as_ref(),
+                        mixer_shortcuts[r_idx].as_ref(),
                         None,
                         bank_steps[r_idx].as_ref().map(|s| s.sequence()),
                         Some(&mut rank_flight),
@@ -15175,6 +16006,7 @@ impl ShardedMeshExecutor {
                         sublayer_taps.insert((layer_idx as u32, 1), tap_t);
                     }
                     ffn_joins[r_idx] = ffn_out.join;
+                    ffn_shared_inputs[r_idx] = ffn_out.shared_input;
                     if let Some(p_out) = ffn_out.pre {
                         pre_tensors[r_idx] = Some(p_out);
                     }
@@ -15233,6 +16065,7 @@ impl ShardedMeshExecutor {
                     partial_ptrs,
                     partial_tensors,
                     &ffn_joins,
+                    Some(&ffn_shared_inputs),
                     hc_red_ptrs,
                     pending,
                     residual_tensors,
@@ -15457,6 +16290,7 @@ impl ShardedMeshExecutor {
         for (rank_idx, rank) in self.ranks.iter().enumerate() {
             if let Some(bank) = &rank.bank {
                 let ledgers = &rank.resident.ledgers;
+                let mut device_observation_failed = false;
                 if let Some(catalog) = catalog.as_ref() {
                     if let Some(sample) = Sample::try_now(
                         ledgers.changes(),
@@ -15464,12 +16298,22 @@ impl ShardedMeshExecutor {
                         std::time::Instant::now,
                         || catalog.device_status(&rank.device),
                     ) {
-                        let _ = ledgers.read(&rank.device, &sample);
+                        if let Some(error) = ledgers.try_read_after(&rank.device, &sample, false).device_error {
+                            tracing::warn!(
+                                rank = rank_idx,
+                                device = %rank.device.info().selector(),
+                                error = %error,
+                                "multi-GPU rank device memory observation failed during settle; keeping floor until live poll"
+                            );
+                            device_observation_failed = true;
+                        }
                     }
                 }
-                let reserve = self.rank_device_growth_reserve(rank_idx, mesh_occupied);
-                bank.settle_device_bank_sync(ledgers, reserve)
-                    .map_err(|e| format!("rank {} settle_streamed_banks: {e}", rank.rank))?;
+                if !device_observation_failed {
+                    let reserve = self.rank_device_growth_reserve(rank_idx, mesh_occupied);
+                    bank.settle_device_bank_sync(ledgers, reserve)
+                        .map_err(|e| format!("rank {} settle_streamed_banks: {e}", rank.rank))?;
+                }
             }
         }
         Ok(())
@@ -15480,6 +16324,27 @@ impl ShardedMeshExecutor {
     /// `ExecutorDomain::begin_host_backing` for `P = 1`). Idempotent and a
     /// safe no-op on unified memory or banks with `host_slots == 0`.
     pub fn begin_host_backing(&self) -> Result<(), String> {
+        // Take a fresh post-`settle_streamed_banks` reading (`after_idle = true`)
+        // so every rank's VRAM growth commit (e.g. Windows WDDM 1:1 commit) and
+        // driver overhead are absorbed into `HostRam` before sizing host tiers
+        // across ranks (matching `ExecutorDomain::begin_host_backing`, Issue #714).
+        if let Some(catalog) = self.cached_catalog().cloned() {
+            if let Some(rank) = self.ranks.iter().find(|r| {
+                r.bank
+                    .as_ref()
+                    .is_some_and(|b| b.has_planned_host_tier())
+            }) {
+                let ledgers = &rank.resident.ledgers;
+                if let Some(sample) = crate::memory::ledger::Sample::try_now(
+                    ledgers.changes(),
+                    &rank.device,
+                    std::time::Instant::now,
+                    || catalog.device_status(&rank.device),
+                ) {
+                    let _ = ledgers.read_after(&rank.device, &sample, true);
+                }
+            }
+        }
         let shared_host_ranks = self
             .ranks
             .iter()
@@ -15997,6 +16862,7 @@ impl ShardedMeshExecutor {
             let ledgers = &rank.resident.ledgers;
             let before_slots = bank.slots();
             let before_host = bank.host_slots();
+            let mut device_observation_failed = false;
             if let Some(catalog) = catalog.as_ref() {
                 if let Some(sample) = Sample::try_now(
                     ledgers.changes(),
@@ -16004,10 +16870,20 @@ impl ShardedMeshExecutor {
                     std::time::Instant::now,
                     || catalog.device_status(&rank.device),
                 ) {
-                    let _ = ledgers.read(&rank.device, &sample);
+                    if let Some(error) = ledgers.try_read_after(&rank.device, &sample, false).device_error {
+                        tracing::warn!(
+                            rank = rank_idx,
+                            device = %rank.device.info().selector(),
+                            error = %error,
+                            "multi-GPU rank device memory observation failed; deferring bank growth until next poll"
+                        );
+                        device_observation_failed = true;
+                        active = true;
+                    }
                 }
             }
             let allow_grow = permit_growth
+                && !device_observation_failed
                 && match self.rank_growth_backoff.get(rank_idx).and_then(|b| *b) {
                     Some((until, _)) if now < until => false,
                     _ => true,
@@ -16899,7 +17775,7 @@ impl ShardedMeshExecutor {
                 .drafter
                 .as_mut()
                 .ok_or("sharded mesh executor has no drafter loaded")?;
-            drafter.ensure_program_bound(&rank0.attested, &rank0.definition)
+            drafter.ensure_program_bound(&rank0.attested, rank0.bank.clone(), &rank0.definition)
         })
     }
 
@@ -16936,7 +17812,13 @@ impl ShardedMeshExecutor {
                     "sharded mesh executor has no drafter loaded".into(),
                 ));
             };
-            drafter.step(&rank0.attested, &rank0.definition, seq, operation)
+            drafter.step(
+                &rank0.attested,
+                rank0.bank.clone(),
+                &rank0.definition,
+                seq,
+                operation,
+            )
         })
     }
 
@@ -20486,7 +21368,7 @@ impl ShardedMeshExecutor {
                                     completions: &mut Vec<NativeGraphCompletion>,
                                     retained: &mut Vec<Tensor>,
                                     any_unfenced: &mut bool|
-                 -> Result<(Option<Vec<u64>>, Vec<Option<Tensor>>), String> {
+                 -> Result<(Option<Vec<u64>>, Vec<Option<Tensor>>, Vec<Option<Tensor>>), String> {
                     let mixer_needs_ar = ranks[0]
                         .pipelined_banks
                         .as_ref()
@@ -20497,10 +21379,11 @@ impl ShardedMeshExecutor {
                         .needs_all_reduce();
                     let mut ptrs = Vec::with_capacity(ranks.len());
                     let mut joins: Vec<Option<Tensor>> = vec![None; ranks.len()];
+                    let mut shortcuts: Vec<Option<Tensor>> = vec![None; ranks.len()];
                     for (r_idx, rank) in ranks.iter_mut().enumerate() {
                         let adv_bindings = advance.bindings(r_idx);
                         let mut seq = rank.device.native_sequence(NativeQueue::Compute);
-                        let (sharded, out_t, join_t) = rank.queue_pipelined_mixer(
+                        let (sharded, out_t, join_t, shortcut_t) = rank.queue_pipelined_mixer(
                             bank_b,
                             layer_idx,
                             &residuals[r_idx],
@@ -20509,6 +21392,7 @@ impl ShardedMeshExecutor {
                             &mut seq,
                         )?;
                         joins[r_idx] = join_t;
+                        shortcuts[r_idx] = shortcut_t;
                         if sharded {
                             ptrs.push(out_t.device_address());
                             retained.push(out_t);
@@ -20527,9 +21411,9 @@ impl ShardedMeshExecutor {
                         }
                     }
                     if mixer_needs_ar {
-                        Ok((Some(ptrs), joins))
+                        Ok((Some(ptrs), joins, shortcuts))
                     } else {
-                        Ok((None, joins))
+                        Ok((None, joins, shortcuts))
                     }
                 };
 
@@ -20605,6 +21489,7 @@ impl ShardedMeshExecutor {
                                                 bank_b: bool,
                                                 prev_layer_idx: usize,
                                                 ffn_joins: Vec<Option<Tensor>>,
+                                                ffn_shared_inputs: Vec<Option<Tensor>>,
                                                 residuals: &mut [Tensor],
                                                 residual_ptrs: &mut [u64],
                                                 advance: &magnitude_state::MeshOwnedAdvance,
@@ -20639,6 +21524,7 @@ impl ShardedMeshExecutor {
                             true,
                             &residuals[r_idx],
                             ffn_joins[r_idx].as_ref(),
+                            ffn_shared_inputs[r_idx].as_ref(),
                             &mut seq,
                         )? {
                             residual_ptrs[r_idx] = next_res.device_address();
@@ -20694,6 +21580,7 @@ impl ShardedMeshExecutor {
                                   bank_b: bool,
                                   layer_idx: usize,
                                   attn_joins: Vec<Option<Tensor>>,
+                                  attn_shortcuts: Vec<Option<Tensor>>,
                                   residuals: &mut [Tensor],
                                   residual_ptrs: &mut [u64],
                                   pre_tensors: &mut [Option<Tensor>],
@@ -20707,7 +21594,7 @@ impl ShardedMeshExecutor {
                                   queued_ngram_reads: &mut QueuedNGramReads,
                                   fail_after_ngram_queue: &mut Option<usize>,
                                   any_unfenced: &mut bool|
-                 -> Result<(Option<Vec<u64>>, Vec<Option<Tensor>>), String> {
+                 -> Result<(Option<Vec<u64>>, Vec<Option<Tensor>>, Vec<Option<Tensor>>), String> {
                     let (ffn_sharded, has_layer_ngram) = {
                         let l0 = &ranks[0]
                             .pipelined_banks
@@ -20722,6 +21609,7 @@ impl ShardedMeshExecutor {
                     };
                     let mut ptrs = Vec::with_capacity(ranks.len());
                     let mut ffn_joins: Vec<Option<Tensor>> = vec![None; ranks.len()];
+                    let mut ffn_shared_inputs: Vec<Option<Tensor>> = vec![None; ranks.len()];
                     for (r_idx, rank) in ranks.iter_mut().enumerate() {
                         let mut seq = rank.device.native_sequence(NativeQueue::Compute);
                         if let Some(next_res) = rank.queue_pipelined_hc_join(
@@ -20730,6 +21618,7 @@ impl ShardedMeshExecutor {
                             false,
                             &residuals[r_idx],
                             attn_joins[r_idx].as_ref(),
+                            None,
                             &mut seq,
                         )? {
                             residual_ptrs[r_idx] = next_res.device_address();
@@ -20760,6 +21649,7 @@ impl ShardedMeshExecutor {
                                 batch_rows,
                                 &residuals[r_idx],
                                 pre_tensors[r_idx].as_ref(),
+                                attn_shortcuts[r_idx].as_ref(),
                                 None,
                                 None,
                                 None,
@@ -20769,6 +21659,7 @@ impl ShardedMeshExecutor {
                                 &mut seq,
                             )?;
                             ffn_joins[r_idx] = ffn_out.join;
+                            ffn_shared_inputs[r_idx] = ffn_out.shared_input;
                             if let Some(p_out) = ffn_out.pre {
                                 pre_tensors[r_idx] = Some(p_out);
                             }
@@ -20819,44 +21710,96 @@ impl ShardedMeshExecutor {
                         }
                     }
                     if ffn_sharded == Some(true) {
-                        Ok((Some(ptrs), ffn_joins))
+                        Ok((Some(ptrs), ffn_joins, ffn_shared_inputs))
                     } else {
-                        Ok((None, ffn_joins))
+                        Ok((None, ffn_joins, ffn_shared_inputs))
                     }
                 };
 
-                type PendingFfn = (usize, Vec<u64>, Vec<Option<Tensor>>);
+                type PendingFfn = (usize, Vec<u64>, Vec<Option<Tensor>>, Vec<Option<Tensor>>);
                 let mut prev_ffn_a: Option<PendingFfn> = None;
                 let mut prev_ffn_b: Option<PendingFfn> = None;
-                let ffn_overwrite_for = |ranks: &[ShardedRank], l_idx: usize| -> bool {
-                    is_hc
-                        || ranks[0]
+                let ffn_ar_elems_for = |ranks: &[ShardedRank], l_idx: usize| -> usize {
+                    ranks[0]
+                        .pipelined_banks
+                        .as_ref()
+                        .expect("pipelined banks")
+                        .bank_a
+                        .layers[l_idx]
+                        .ffn
+                        .as_ref()
+                        .and_then(ShardedFfnGraph::hc_join)
+                        .map_or(batch_elems, |j| j.reduce_elem_count(batch_rows, batch_elems))
+                };
+                let ffn_ar_finish_spec_for =
+                    |ranks: &[ShardedRank],
+                     bank_b: bool,
+                     l_idx: usize,
+                     hc_ptrs: &[u64],
+                     res_ptrs: &[u64]|
+                     -> (usize, Vec<u64>, seismic_collectives::ReduceWriteMode) {
+                        let ffn0 = ranks[0]
                             .pipelined_banks
                             .as_ref()
                             .expect("pipelined banks")
-                            .bank_a
+                            .bank(bank_b)
                             .layers[l_idx]
                             .ffn
-                            .as_ref()
-                            .is_some_and(ShardedFfnGraph::has_post_norm)
-                };
-                for layer_idx in 0..num_layers {
-                    if let Some((prev_l, prev_ptrs, prev_joins)) = prev_ffn_a.take() {
-                        let ffn_ow = ffn_overwrite_for(&self.ranks, prev_l);
-                        let dst_a = if ffn_ow { &hc_red_a_ptrs } else { &residual_a_ptrs };
-                        let ffn_ar_mode = if ffn_ow {
+                            .as_ref();
+                        let join0 = ffn0.and_then(ShardedFfnGraph::hc_join);
+                        let ar_elems = join0
+                            .map_or(batch_elems, |j| j.reduce_elem_count(batch_rows, batch_elems));
+                        let has_latent = join0.is_some_and(|j| j.latent().is_some());
+                        let ffn_ow = is_hc
+                            || join0.is_some()
+                            || ffn0.is_some_and(ShardedFfnGraph::has_post_norm);
+                        let dst = if has_latent {
+                            ranks
+                                .iter()
+                                .map(|r| {
+                                    r.pipelined_banks
+                                        .as_ref()
+                                        .expect("pipelined banks")
+                                        .bank(bank_b)
+                                        .layers[l_idx]
+                                        .ffn
+                                        .as_ref()
+                                        .and_then(ShardedFfnGraph::hc_join)
+                                        .expect("latent join")
+                                        .latent()
+                                        .expect("latent reduction")
+                                        .dst_ptr()
+                                })
+                                .collect()
+                        } else if ffn_ow {
+                            hc_ptrs.to_vec()
+                        } else {
+                            res_ptrs.to_vec()
+                        };
+                        let mode = if ffn_ow {
                             seismic_collectives::ReduceWriteMode::OverwriteDst
                         } else {
                             seismic_collectives::ReduceWriteMode::AddResidual
                         };
+                        (ar_elems, dst, mode)
+                    };
+                for layer_idx in 0..num_layers {
+                    if let Some((prev_l, prev_ptrs, prev_joins, prev_shared)) = prev_ffn_a.take() {
+                        let (ar_elems, dst_a, ffn_ar_mode) = ffn_ar_finish_spec_for(
+                            &self.ranks,
+                            false,
+                            prev_l,
+                            &hc_red_a_ptrs,
+                            &residual_a_ptrs,
+                        );
                         unsafe {
                             self.device_group
                                 .collectives_mut()
                                 .pipelined_all_reduce_finish_with_mode(
                                     0,
-                                    batch_elems,
+                                    ar_elems,
                                     &prev_ptrs,
-                                    dst_a,
+                                    &dst_a,
                                     &compute_streams,
                                     ffn_ar_mode,
                                 )
@@ -20867,6 +21810,7 @@ impl ShardedMeshExecutor {
                             false,
                             prev_l,
                             prev_joins,
+                            prev_shared,
                             &mut residual_a,
                             &mut residual_a_ptrs,
                             &advance,
@@ -20878,7 +21822,7 @@ impl ShardedMeshExecutor {
                             &mut any_unfenced,
                         )?;
                     }
-                    let (attn_a_ptrs, attn_a_joins) = submit_mixer(
+                    let (attn_a_ptrs, attn_a_joins, attn_a_shortcuts) = submit_mixer(
                         &mut self.ranks,
                         false,
                         layer_idx,
@@ -20900,22 +21844,22 @@ impl ShardedMeshExecutor {
                     }
 
                     let attn_b_res = if split {
-                        if let Some((prev_l, prev_ptrs, prev_joins)) = prev_ffn_b.take() {
-                            let ffn_ow = ffn_overwrite_for(&self.ranks, prev_l);
-                            let dst_b = if ffn_ow { &hc_red_b_ptrs } else { &residual_b_ptrs };
-                            let ffn_ar_mode = if ffn_ow {
-                                seismic_collectives::ReduceWriteMode::OverwriteDst
-                            } else {
-                                seismic_collectives::ReduceWriteMode::AddResidual
-                            };
+                        if let Some((prev_l, prev_ptrs, prev_joins, prev_shared)) = prev_ffn_b.take() {
+                            let (ar_elems, dst_b, ffn_ar_mode) = ffn_ar_finish_spec_for(
+                                &self.ranks,
+                                true,
+                                prev_l,
+                                &hc_red_b_ptrs,
+                                &residual_b_ptrs,
+                            );
                             unsafe {
                                 self.device_group
                                     .collectives_mut()
                                     .pipelined_all_reduce_finish_with_mode(
                                         1,
-                                        batch_elems,
+                                        ar_elems,
                                         &prev_ptrs,
-                                        dst_b,
+                                        &dst_b,
                                         &compute_streams,
                                         ffn_ar_mode,
                                     )
@@ -20926,6 +21870,7 @@ impl ShardedMeshExecutor {
                                 true,
                                 prev_l,
                                 prev_joins,
+                                prev_shared,
                                 &mut residual_b,
                                 &mut residual_b_ptrs,
                                 &advance,
@@ -20937,7 +21882,7 @@ impl ShardedMeshExecutor {
                                 &mut any_unfenced,
                             )?;
                         }
-                        let (attn_b_ptrs, attn_b_joins) = submit_mixer(
+                        let (attn_b_ptrs, attn_b_joins, attn_b_shortcuts) = submit_mixer(
                             &mut self.ranks,
                             true,
                             layer_idx,
@@ -20957,7 +21902,7 @@ impl ShardedMeshExecutor {
                                     .map_err(|e| format!("pipelined AR start B attn: {e}"))?;
                             }
                         }
-                        Some((attn_b_ptrs, attn_b_joins))
+                        Some((attn_b_ptrs, attn_b_joins, attn_b_shortcuts))
                     } else {
                         None
                     };
@@ -20993,11 +21938,12 @@ impl ShardedMeshExecutor {
                                 .map_err(|e| format!("pipelined AR finish A attn: {e}"))?;
                         }
                     }
-                    let (ffn_a_ptrs, ffn_a_joins) = submit_ffn(
+                    let (ffn_a_ptrs, ffn_a_joins, ffn_a_shared) = submit_ffn(
                         &mut self.ranks,
                         false,
                         layer_idx,
                         attn_a_joins,
+                        attn_a_shortcuts,
                         &mut residual_a,
                         &mut residual_a_ptrs,
                         &mut pre_a,
@@ -21013,17 +21959,18 @@ impl ShardedMeshExecutor {
                         &mut any_unfenced,
                     )?;
                     if let Some(ptrs_a) = ffn_a_ptrs {
+                        let ffn_ar_elems = ffn_ar_elems_for(&self.ranks, layer_idx);
                         unsafe {
                             self.device_group
                                 .collectives_mut()
-                                .pipelined_all_reduce_start(0, batch_elems, &ptrs_a, &compute_streams, !split)
+                                .pipelined_all_reduce_start(0, ffn_ar_elems, &ptrs_a, &compute_streams, !split)
                                 .map_err(|e| format!("pipelined AR start A ffn: {e}"))?;
                         }
-                        prev_ffn_a = Some((layer_idx, ptrs_a, ffn_a_joins));
+                        prev_ffn_a = Some((layer_idx, ptrs_a, ffn_a_joins, ffn_a_shared));
                     }
 
                     // Finish B attn AR (overlapped with FFN_A), run FFN_B, start B ffn AR.
-                    if let Some((attn_b_ptrs, attn_b_joins)) = attn_b_res {
+                    if let Some((attn_b_ptrs, attn_b_joins, attn_b_shortcuts)) = attn_b_res {
                         if let Some(ref ptrs_b) = attn_b_ptrs {
                             let dst_b = if mixer_overwrite { &hc_red_b_ptrs } else { &residual_b_ptrs };
                             unsafe {
@@ -21040,11 +21987,12 @@ impl ShardedMeshExecutor {
                                     .map_err(|e| format!("pipelined AR finish B attn: {e}"))?;
                             }
                         }
-                        let (ffn_b_ptrs, ffn_b_joins) = submit_ffn(
+                        let (ffn_b_ptrs, ffn_b_joins, ffn_b_shared) = submit_ffn(
                             &mut self.ranks,
                             true,
                             layer_idx,
                             attn_b_joins,
+                            attn_b_shortcuts,
                             &mut residual_b,
                             &mut residual_b_ptrs,
                             &mut pre_b,
@@ -21060,34 +22008,35 @@ impl ShardedMeshExecutor {
                             &mut any_unfenced,
                         )?;
                         if let Some(ptrs_b) = ffn_b_ptrs {
+                            let ffn_ar_elems = ffn_ar_elems_for(&self.ranks, layer_idx);
                             unsafe {
                                 self.device_group
                                     .collectives_mut()
-                                    .pipelined_all_reduce_start(1, batch_elems, &ptrs_b, &compute_streams, false)
+                                    .pipelined_all_reduce_start(1, ffn_ar_elems, &ptrs_b, &compute_streams, false)
                                     .map_err(|e| format!("pipelined AR start B ffn: {e}"))?;
                             }
-                            prev_ffn_b = Some((layer_idx, ptrs_b, ffn_b_joins));
+                            prev_ffn_b = Some((layer_idx, ptrs_b, ffn_b_joins, ffn_b_shared));
                         }
                     }
                 }
 
                 // Finish final A (and B when split) FFN AllReduces (+ HC join / PostNorm / NGram) before collapse & readout.
-                if let Some((prev_l, prev_ptrs, prev_joins)) = prev_ffn_a.take() {
-                    let ffn_ow = ffn_overwrite_for(&self.ranks, prev_l);
-                    let dst_a = if ffn_ow { &hc_red_a_ptrs } else { &residual_a_ptrs };
-                    let ffn_ar_mode = if ffn_ow {
-                        seismic_collectives::ReduceWriteMode::OverwriteDst
-                    } else {
-                        seismic_collectives::ReduceWriteMode::AddResidual
-                    };
+                if let Some((prev_l, prev_ptrs, prev_joins, prev_shared)) = prev_ffn_a.take() {
+                    let (ar_elems, dst_a, ffn_ar_mode) = ffn_ar_finish_spec_for(
+                        &self.ranks,
+                        false,
+                        prev_l,
+                        &hc_red_a_ptrs,
+                        &residual_a_ptrs,
+                    );
                     unsafe {
                         self.device_group
                             .collectives_mut()
                             .pipelined_all_reduce_finish_with_mode(
                                 0,
-                                batch_elems,
+                                ar_elems,
                                 &prev_ptrs,
-                                dst_a,
+                                &dst_a,
                                 &compute_streams,
                                 ffn_ar_mode,
                             )
@@ -21098,6 +22047,7 @@ impl ShardedMeshExecutor {
                         false,
                         prev_l,
                         prev_joins,
+                        prev_shared,
                         &mut residual_a,
                         &mut residual_a_ptrs,
                         &advance,
@@ -21109,22 +22059,22 @@ impl ShardedMeshExecutor {
                         &mut any_unfenced,
                     )?;
                 }
-                if let Some((prev_l, prev_ptrs, prev_joins)) = prev_ffn_b.take() {
-                    let ffn_ow = ffn_overwrite_for(&self.ranks, prev_l);
-                    let dst_b = if ffn_ow { &hc_red_b_ptrs } else { &residual_b_ptrs };
-                    let ffn_ar_mode = if ffn_ow {
-                        seismic_collectives::ReduceWriteMode::OverwriteDst
-                    } else {
-                        seismic_collectives::ReduceWriteMode::AddResidual
-                    };
+                if let Some((prev_l, prev_ptrs, prev_joins, prev_shared)) = prev_ffn_b.take() {
+                    let (ar_elems, dst_b, ffn_ar_mode) = ffn_ar_finish_spec_for(
+                        &self.ranks,
+                        true,
+                        prev_l,
+                        &hc_red_b_ptrs,
+                        &residual_b_ptrs,
+                    );
                     unsafe {
                         self.device_group
                             .collectives_mut()
                             .pipelined_all_reduce_finish_with_mode(
                                 1,
-                                batch_elems,
+                                ar_elems,
                                 &prev_ptrs,
-                                dst_b,
+                                &dst_b,
                                 &compute_streams,
                                 ffn_ar_mode,
                             )
@@ -21135,6 +22085,7 @@ impl ShardedMeshExecutor {
                         true,
                         prev_l,
                         prev_joins,
+                        prev_shared,
                         &mut residual_b,
                         &mut residual_b_ptrs,
                         &advance,
@@ -22769,166 +23720,58 @@ impl ShardedMeshExecutor {
             .hc_reduced_buf
             .is_some();
         let row_bytes = (self.hidden as usize) * 4;
-        let place_class_key = |place: usize| -> ShardedClassKey {
-            if chunk_lens[place] == chunk_rows {
-                full_class_key
-            } else {
-                tail_class_key
-            }
+        let plan = ChainStepPlan {
+            p,
+            num_places,
+            chunk_rows,
+            chunk_lens: &chunk_lens,
+            has_tail_class,
+            full_class_key,
+            tail_class_key,
+            is_hc,
+            has_reduced_buf,
+            row_bytes,
+            use_copy_engine_ar,
+            collect_full_logits,
+            streams: streams.as_deref(),
+            conditioning,
+            chain_advance: &chain_advance,
+            place_controls: &place_controls,
+            place_entry_token_bytes: &place_entry_token_bytes,
+            bank_steps: &bank_steps,
+            bank_merges: &bank_merges,
+            bank_servings: &bank_servings,
+            bank_group_reads: &bank_group_reads,
         };
 
         let step_result = (|| -> Result<(Vec<Option<Tensor>>, Vec<Tensor>), String> {
-            let mut pending: Vec<Option<NativeGraphSequence>> = self
+            let pending: Vec<Option<NativeGraphSequence>> = self
                 .ranks
                 .iter()
                 .map(|r| Some(r.device.native_sequence(NativeQueue::Compute)))
                 .collect();
-            let mut pending_ngram_indices: Vec<Vec<usize>> = vec![Vec::new(); p];
-            let mut queued_ngram_reads = QueuedNGramReads::new();
+            let mut state = ChainStepState {
+                completions: &mut completions,
+                conditioning_staging: &mut conditioning_staging,
+                conditioning_outputs: &mut conditioning_outputs,
+                accepted_dma_pass_fences: &mut accepted_dma_pass_fences,
+                argmax_participated: &mut argmax_participated,
+                argmax_enqueued: &mut argmax_enqueued,
+                any_unfenced: &mut any_unfenced,
+                copy_engine_used: &mut copy_engine_used,
+                place_residuals: &mut place_residuals,
+                place_residual_ptrs: &mut place_residual_ptrs,
+                place_pre: &mut place_pre,
+                pending,
+                pending_ngram_indices: vec![Vec::new(); p],
+                queued_ngram_reads: QueuedNGramReads::new(),
+                partial_ptrs: vec![0; p],
+                partial_tensors: vec![None; p],
+                step_kept_tensors: Vec::new(),
+            };
 
-            // 5a. Entry (+ optional conditioning + optional hc_widen) per place,
-            //     copying into owned `place_residuals[r][place]` so places never
-            //     alias `entry.outputs`.
-            for place in 0..num_places {
-                let ck = place_class_key(place);
-                let place_len = chunk_lens[place];
-                let tok_start = chain_advance.chunk_offset(place);
-                let place_cond = conditioning.map(|ov| {
-                    slice_conditioning_overlays(ov, tok_start, tok_start + place_len, row_bytes)
-                });
-                let place_cond_slice = place_cond.as_deref().filter(|ov| !ov.is_empty());
-
-                for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
-                    let g = rank.graphs.get_mut(&ck).expect("graphs ensured");
-                    if g.compiled_whole_step.take().is_some() {
-                        recycle_row_class_graphs(g)?;
-                    }
-                    g.entry
-                        .slot
-                        .write_input(&g.entry.tokens_port, &place_entry_token_bytes[r_idx][place])
-                        .map_err(|e| format!("write chain entry tokens place {place}: {e}"))?;
-                    let bindings = g.entry.bound.bindings();
-                    let out_slot = g.entry.outputs.take().expect("entry outputs available");
-                    let seq = pending[r_idx]
-                        .get_or_insert_with(|| rank.device.native_sequence(NativeQueue::Compute));
-                    let out = g
-                        .entry
-                        .slot
-                        .attach(bindings, out_slot)
-                        .map_err(|e| format!("attach chain entry place {place}: {e}"))?
-                        .queue(seq)
-                        .map_err(|e| format!("queue chain entry place {place}: {e}"))?;
-                    let mut res_t = out
-                        .exported(&g.entry.hidden_out)
-                        .ok_or("chain entry graph did not export hidden")?;
-                    g.entry.outputs = Some(out);
-
-                    if let Some(overlays) = place_cond_slice {
-                        for ov in overlays {
-                            let ov_rows = (ov.row_end - ov.row_start) as u64;
-                            let source = Tensor::from_host(
-                                &rank.charges,
-                                Element::f32(),
-                                &[ov_rows, self.hidden],
-                                ov.f32_bytes,
-                            )
-                            .map_err(|e| {
-                                format!("rank {} chain conditioning staging: {e}", rank.rank)
-                            })?;
-                            let destination = res_t
-                                .slice_leading(ov.row_start as u64, ov.row_end as u64)
-                                .map_err(|e| {
-                                    format!("rank {} chain conditioning slice: {e}", rank.rank)
-                                })?;
-                            let overlay_graph = rank.conditioning_overlay_graph(ov_rows)?;
-                            let mut ob = overlay_graph.plan.bindings();
-                            ob.set(&rank.charges, &overlay_graph.source, &source)
-                                .map_err(|e| format!("bind chain cond source: {e}"))?;
-                            ob.set(&rank.charges, &overlay_graph.destination, &destination)
-                                .map_err(|e| format!("bind chain cond dst: {e}"))?;
-                            let mut oslot = overlay_graph
-                                .plan
-                                .new_slot(&rank.charges)
-                                .map_err(|e| format!("chain cond slot: {e}"))?;
-                            let oout = overlay_graph
-                                .plan
-                                .new_outputs(&rank.charges)
-                                .map_err(|e| format!("chain cond outputs: {e}"))?;
-                            let queued_out = oslot
-                                .attach(ob, oout)
-                                .map_err(|e| format!("attach chain cond: {e}"))?
-                                .queue(seq)
-                                .map_err(|e| format!("queue chain cond: {e}"))?;
-                            conditioning_staging.push(source);
-                            conditioning_outputs.push(queued_out);
-                        }
-                    }
-
-                    let g = rank.graphs.get_mut(&ck).expect("graphs ensured");
-                    if let Some(widen) = &mut g.hc_widen {
-                        let mut wb = widen.bound.bindings();
-                        wb.set(&rank.charges, &widen.hidden_in, &res_t)
-                            .map_err(|e| format!("bind chain hc widen: {e}"))?;
-                        let wos = widen.outputs.take().expect("hc widen outputs");
-                        let wout = widen
-                            .slot
-                            .attach(wb, wos)
-                            .map_err(|e| format!("attach chain hc widen: {e}"))?
-                            .queue(seq)
-                            .map_err(|e| format!("queue chain hc widen: {e}"))?;
-                        res_t = wout
-                            .exported(&widen.streams_out)
-                            .ok_or("chain hc widen did not export streams")?;
-                        place_pre[r_idx][place] = widen.initial_pre.clone();
-                        widen.outputs = Some(wout);
-                    }
-
-                    let chain_charges = &rank
-                        .chain_pass_group
-                        .as_ref()
-                        .expect("chain pass group")
-                        .charges;
-                    let owned_res = Tensor::zeros(chain_charges, Element::f32(), res_t.extents())
-                        .map_err(|e| format!("alloc chain residual place {place}: {e}"))?;
-                    enqueue_f32_copy_with(
-                        &rank.device,
-                        chain_charges,
-                        rank.f32_copy_kernel.as_ref().expect("f32_copy prepared"),
-                        &res_t,
-                        &owned_res,
-                        seq,
-                    )?;
-                    place_residual_ptrs[r_idx].push(owned_res.device_address());
-                    place_residuals[r_idx].push(owned_res);
-                }
-
-                // Flush + wait entry before the next place overwrites
-                // `entry.slot`'s token upload buffer (~20 us/place).
-                if place + 1 < num_places {
-                    flush_rank_sequences(
-                        &mut pending,
-                        &mut pending_ngram_indices,
-                        &mut completions,
-                        &mut queued_ngram_reads,
-                        &mut any_unfenced,
-                    )?;
-                    for comp in completions.drain(..) {
-                        comp.wait().map_err(|e| format!("chain entry wait: {e}"))?;
-                    }
-                    for rank in self.ranks.iter_mut() {
-                        let g = rank.graphs.get_mut(&ck).expect("graphs ensured");
-                        recycle_outputs(&mut g.entry.outputs, &g.entry.plan)?;
-                        if let Some(w) = &mut g.hc_widen {
-                            recycle_outputs(&mut w.outputs, &w.plan)?;
-                        }
-                    }
-                }
-            }
-
-            let need_partial_tensor = streams.is_none();
-            let mut partial_ptrs: Vec<u64> = vec![0; p];
-            let mut partial_tensors: Vec<Option<Tensor>> = vec![None; p];
-            let mut step_kept_tensors: Vec<Tensor> = Vec::new();
+            // 5a. Entry (+ optional conditioning + optional hc_widen) per place.
+            self.run_chain_entry_phase(&plan, &mut state)?;
 
             // 5b. Layer-major execution across all `L` blocks.
             for layer_idx in 0..num_layers {
@@ -22948,1561 +23791,51 @@ impl ShardedMeshExecutor {
                     )
                 };
 
-                // --- (A) Mixer + AllReduce for every place `0..K` in chain order ---
-                for place in 0..num_places {
-                    let ck = place_class_key(place);
-                    let place_elems = chunk_lens[place] * (self.hidden as usize);
-                    let place_use_ce = use_copy_engine_ar && chunk_lens[place] >= 32;
-                    let hc_red_ptrs: Vec<u64> = if has_reduced_buf {
-                        self.ranks
-                            .iter()
-                            .map(|r| {
-                                r.graphs
-                                    .get(&ck)
-                                    .expect("graphs ensured")
-                                    .hc_reduced_buf
-                                    .as_ref()
-                                    .expect("hc_reduced_buf")
-                                    .device_address()
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    let mut attn_joins: Vec<Option<Tensor>> = vec![None; p];
-                    let mut step_res: Vec<Tensor> = (0..p)
-                        .map(|r| place_residuals[r][place].clone())
-                        .collect();
-                    let mut step_res_ptrs: Vec<u64> =
-                        (0..p).map(|r| place_residual_ptrs[r][place]).collect();
-                    let mut step_pre: Vec<Option<Tensor>> =
-                        (0..p).map(|r| place_pre[r][place].clone()).collect();
+                let place_shortcuts = self.run_chain_mixer_layer(
+                    &plan,
+                    &mut state,
+                    layer_idx,
+                    mixer_needs_ar,
+                    mixer_has_pn,
+                )?;
 
-                    for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
-                        let adv_bindings = chain_advance.bindings(place, r_idx);
-                        let g = rank.graphs.get_mut(&ck).expect("graphs ensured");
-                        let mixer = &mut g.layers[layer_idx].mixer;
-                        queue_rank_mixer_layer(
-                            r_idx,
-                            &rank.device,
-                            &rank.charges,
-                            mixer,
-                            place_controls[r_idx][place].refs(),
-                            layer_idx,
-                            &adv_bindings,
-                            &mut pending[r_idx],
-                            &mut step_res[r_idx],
-                            &mut step_res_ptrs[r_idx],
-                            &mut step_pre[r_idx],
-                            &mut attn_joins[r_idx],
-                            &mut partial_ptrs[r_idx],
-                            &mut partial_tensors[r_idx],
-                            need_partial_tensor,
-                        )?;
-                    }
-
-                    if mixer_needs_ar {
-                        flush_rank_sequences(
-                            &mut pending,
-                            &mut pending_ngram_indices,
-                            &mut completions,
-                            &mut queued_ngram_reads,
-                            &mut any_unfenced,
-                        )?;
-                        self.finish_sublayer_all_reduce(
-                            ck,
-                            layer_idx,
-                            place_elems,
-                            true,
-                            is_hc,
-                            mixer_has_pn,
-                            streams.as_deref(),
-                            place_use_ce,
-                            &mut copy_engine_used,
-                            &partial_ptrs,
-                            &mut partial_tensors,
-                            &attn_joins,
-                            &hc_red_ptrs,
-                            &mut pending,
-                            &mut step_res,
-                            &mut step_res_ptrs,
-                            &mut completions,
-                        )?;
-                    }
-
-                    // If `step_res[r]` moved out of `place_residuals[r][place]`
-                    // (non-sharded mixer, HC join, or PostNorm), copy it back
-                    // into the owned `place_residuals[r][place]` buffer so later
-                    // places never overwrite it via shared `output_arenas`.
-                    for (r_idx, rank) in self.ranks.iter().enumerate() {
-                        if step_res_ptrs[r_idx] != place_residual_ptrs[r_idx][place] {
-                            let chain_charges = &rank
-                                .chain_pass_group
-                                .as_ref()
-                                .expect("chain pass group")
-                                .charges;
-                            let seq = pending[r_idx].get_or_insert_with(|| {
-                                rank.device.native_sequence(NativeQueue::Compute)
-                            });
-                            enqueue_f32_copy_with(
-                                &rank.device,
-                                chain_charges,
-                                rank.f32_copy_kernel.as_ref().expect("f32_copy prepared"),
-                                &step_res[r_idx],
-                                &place_residuals[r_idx][place],
-                                seq,
-                            )?;
-                        }
-                        if let Some(pre_val) = step_pre[r_idx].take() {
-                            if place_pre[r_idx][place]
-                                .as_ref()
-                                .is_none_or(|p0| p0.device_address() != pre_val.device_address())
-                            {
-                                let chain_charges = &rank
-                                    .chain_pass_group
-                                    .as_ref()
-                                    .expect("chain pass group")
-                                    .charges;
-                                let owned_pre =
-                                    Tensor::zeros(chain_charges, Element::f32(), pre_val.extents())
-                                        .map_err(|e| format!("alloc chain pre: {e}"))?;
-                                let seq = pending[r_idx].get_or_insert_with(|| {
-                                    rank.device.native_sequence(NativeQueue::Compute)
-                                });
-                                enqueue_f32_copy_with(
-                                    &rank.device,
-                                    chain_charges,
-                                    rank.f32_copy_kernel.as_ref().expect("f32_copy prepared"),
-                                    &pre_val,
-                                    &owned_pre,
-                                    seq,
-                                )?;
-                                place_pre[r_idx][place] = Some(owned_pre);
-                            }
-                        }
-                    }
-
-                    // Release per-place exports and recycle `mixer` / `hc_join` / `post_norm`
-                    // outputs on `ck` so the next place sharing `full_class_key` can attach
-                    // in FIFO compute-stream order.
-                    drop(step_res);
-                    drop(step_pre);
-                    drop(attn_joins);
-                    for pt in &mut partial_tensors {
-                        *pt = None;
-                    }
-                    for rank in self.ranks.iter_mut() {
-                        let g = rank.graphs.get_mut(&ck).expect("graphs ensured");
-                        g.layers[layer_idx].mixer.recycle()?;
-                    }
-                }
-
-                // --- (B) FFN ---
                 if let Some(is_sharded) = ffn_sharded {
+                    let ffn_spec = ChainLayerFfnSpec {
+                        layer_idx,
+                        is_sharded,
+                        has_post_norm: ffn_has_pn,
+                    };
                     if ffn_grouped {
-                        // Phase (i): Queue `Split::Front` for ALL `K` places on all `P` ranks,
-                        // writing each place's crossing slice `[place * chunk_rows ..]`.
-                        let mut rank_filled = Vec::with_capacity(p);
-                        let mut rank_windows = Vec::with_capacity(p);
-                        let mut rank_layer_idx = Vec::with_capacity(p);
-                        let mut front_shared_inputs: Vec<Vec<Option<Tensor>>> =
-                            (0..p).map(|_| vec![None; num_places]).collect();
-                        let mut ffn_joins: Vec<Vec<Option<Tensor>>> =
-                            (0..p).map(|_| vec![None; num_places]).collect();
-
-                        for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
-                            let bank = rank.bank.as_ref().expect("streamed rank bank");
-                            let serving = bank_servings[r_idx].as_ref().expect("bank serving");
-                            let steps_r = bank_steps[r_idx].as_ref().expect("bank steps");
-                            let chain_group = rank
-                                .chain_pass_group
-                                .as_mut()
-                                .expect("chain pass group");
-                            let chain_front_class_key = chain_group.front_class_key;
-                            let chain_front_graph_id = chain_group.front_graph_id;
-                            let chain_layer = chain_group.layers[layer_idx]
-                                .as_mut()
-                                .expect("chain grouped layer");
-                            let grouped_layer_idx = chain_layer.layer_index;
-                            let filled = !serving.layer_whole(grouped_layer_idx);
-                            let windows = if filled { bank.plan().windows() } else { 1 };
-                            rank_filled.push(filled);
-                            rank_windows.push(windows);
-                            rank_layer_idx.push(grouped_layer_idx);
-
-                            for place in 0..num_places {
-                                let ck = place_class_key(place);
-                                let place_rows = chunk_lens[place] as u64;
-                                let row_start = (place as u64) * (chunk_rows as u64);
-                                let row_end = row_start + place_rows;
-                                let is_full_place = chunk_lens[place] == chunk_rows;
-                                let step_seq = steps_r[place].sequence();
-
-                                let g = rank.graphs.get_mut(&ck).expect("graphs ensured");
-                                let ShardedFfnGraph::GroupedStreamed(grouped) =
-                                    g.layers[layer_idx].ffn.as_mut().expect("grouped ffn")
-                                else {
-                                    return Err(format!(
-                                        "rank {r_idx} layer {layer_idx}: expected GroupedStreamed"
-                                    ));
-                                };
-                                let mut bindings = grouped.front.bound.bindings();
-                                bindings
-                                    .set(
-                                        &rank.charges,
-                                        &grouped.front_hidden_in,
-                                        &place_residuals[r_idx][place],
-                                    )
-                                    .map_err(|e| format!("bind chain front hidden: {e}"))?;
-                                if let (Some(p_port), Some(p_val)) =
-                                    (&grouped.front_pre_in, place_pre[r_idx][place].as_ref())
-                                {
-                                    bindings
-                                        .set(&rank.charges, p_port, p_val)
-                                        .map_err(|e| format!("bind chain front pre: {e}"))?;
-                                }
-                                for (port, buf) in grouped
-                                    .front_crossing
-                                    .iter()
-                                    .zip(chain_layer.split_view.crossing.iter())
-                                {
-                                    let sliced = buf
-                                        .slice_leading(row_start, row_end)
-                                        .map_err(|e| format!("slice chain front crossing: {e}"))?;
-                                    bindings
-                                        .set(&rank.charges, port, &sliced)
-                                        .map_err(|e| format!("bind chain front crossing: {e}"))?;
-                                }
-                                let (slot_ref, out_slot_ref) = if is_full_place {
-                                    debug_assert_eq!(
-                                        chain_front_class_key, ck,
-                                        "chain front_slots class_key mismatch"
-                                    );
-                                    debug_assert_eq!(
-                                        chain_front_graph_id, g.instance_id,
-                                        "chain front_slots graph instance mismatch"
-                                    );
-                                    (
-                                        &mut chain_layer.front_slots[place],
-                                        &mut chain_layer.front_outputs[place],
-                                    )
-                                } else {
-                                    (&mut grouped.front.slot, &mut grouped.front.outputs)
-                                };
-                                grouped.front.bank_ports.bind_step(
-                                    &rank.charges,
-                                    bank,
-                                    slot_ref,
-                                    &mut bindings,
-                                    step_seq,
-                                    place_rows,
-                                    None,
-                                    place,
-                                    None,
-                                )?;
-                                let out_slot = out_slot_ref
-                                    .take()
-                                    .expect("chain front outputs available");
-                                let seq = pending[r_idx].get_or_insert_with(|| {
-                                    rank.device.native_sequence(NativeQueue::Compute)
-                                });
-                                let out = slot_ref
-                                    .attach(bindings, out_slot)
-                                    .map_err(|e| format!("attach chain front {layer_idx} p{place}: {e}"))?
-                                    .queue(seq)
-                                    .map_err(|e| format!("queue chain front {layer_idx} p{place}: {e}"))?;
-                                grouped.front.bank_ports.register_parks(
-                                    bank,
-                                    step_seq,
-                                    None,
-                                    &out,
-                                )?;
-                                if let Some(shared_in) = &grouped.shared_input_out {
-                                    front_shared_inputs[r_idx][place] = out.exported(shared_in);
-                                }
-                                if let Some(j_out) = &grouped.join_out {
-                                    ffn_joins[r_idx][place] = out.exported(j_out);
-                                }
-                                if let Some(p_out) = &grouped.pre_out {
-                                    if let Some(p_t) = out.exported(p_out) {
-                                        let owned_pre = Tensor::zeros(
-                                            &chain_group.charges,
-                                            Element::f32(),
-                                            p_t.extents(),
-                                        )
-                                        .map_err(|e| format!("alloc chain front pre: {e}"))?;
-                                        enqueue_f32_copy_with(
-                                            &rank.device,
-                                            &chain_group.charges,
-                                            rank.f32_copy_kernel
-                                                .as_ref()
-                                                .expect("f32_copy prepared"),
-                                            &p_t,
-                                            &owned_pre,
-                                            seq,
-                                        )?;
-                                        place_pre[r_idx][place] = Some(owned_pre);
-                                    }
-                                }
-                                *out_slot_ref = Some(out);
-                            }
-                        }
-
-                        // Flush ALL ranks' `Front` sequences and expose through `steps[K-1]`.
-                        if rank_filled.iter().any(|&f| f) {
-                            let mut rank_ngrams: Vec<Vec<usize>> = pending_ngram_indices
-                                .iter_mut()
-                                .map(std::mem::take)
-                                .collect();
-                            submit_and_wait_grouped_fronts(
-                                p,
-                                &mut completions,
-                                &mut any_unfenced,
-                                |r_idx| {
-                                    let Some(seq) = pending[r_idx].take() else {
-                                        return Ok(None);
-                                    };
-                                    if seq.is_empty() {
-                                        return Ok(None);
-                                    }
-                                    let comp = seq.submit().map_err(|e| {
-                                        (classify_launch_error(&e), e.to_string())
-                                    })?;
-                                    let has_issue_failure = comp.has_issue_failure();
-                                    let bank =
-                                        self.ranks[r_idx].bank.as_ref().expect("streamed bank");
-                                    let last_seq = bank_steps[r_idx]
-                                        .as_ref()
-                                        .expect("bank steps")
-                                        .last()
-                                        .expect("non-empty")
-                                        .sequence();
-                                    let needs_visibility = rank_filled[r_idx]
-                                        && bank.tier_copy_dma()
-                                        && bank.parks().kept()
-                                        && bank.parks().prefill_front_visible(rank_layer_idx[r_idx])
-                                            < last_seq;
-                                    Ok(Some((comp, has_issue_failure, needs_visibility)))
-                                },
-                                |comp| {
-                                    comp.wait().map_err(|e| {
-                                        (classify_launch_error(&e), e.to_string())
-                                    })
-                                },
-                                |event| match event {
-                                    GroupedFrontEvent::Issued(r_idx) => {
-                                        queued_ngram_reads.mark_issued(&rank_ngrams[r_idx]);
-                                    }
-                                    GroupedFrontEvent::Uncertain(r_idx) => {
-                                        let ngrams = std::mem::take(&mut rank_ngrams[r_idx]);
-                                        queued_ngram_reads.mark_uncertain(&ngrams);
-                                    }
-                                    GroupedFrontEvent::Visible(r_idx) => {
-                                        let bank =
-                                            self.ranks[r_idx].bank.as_ref().expect("streamed bank");
-                                        let last_seq = bank_steps[r_idx]
-                                            .as_ref()
-                                            .expect("bank steps")
-                                            .last()
-                                            .expect("non-empty")
-                                            .sequence();
-                                        bank.parks().mark_prefill_front_visible(
-                                            rank_layer_idx[r_idx],
-                                            last_seq,
-                                        );
-                                    }
-                                },
-                            )?;
-                        }
-
-                        // Phase (ii): Concurrent per-rank merged `Fill`/DMA + `OnceStage::Pass`
-                        // across each rank's merge sets (typically ONE pass covering all `K`
-                        // places, sweeping cold experts across PCIe ONCE!).
-                        struct ChainRankPassWork<'a> {
-                            r_idx: usize,
-                            layer_idx: usize,
-                            chunk_rows: u64,
-                            pass_places: usize,
-                            chunk_lens: &'a [usize],
-                            device: &'a Device,
-                            charges: &'a Charges,
-                            copy_kernel: &'a seismic::NativeKernel<feature_copy::Entry>,
-                            bank: &'a Arc<crate::experts::ExpertBank>,
-                            step_seqs: Vec<u64>,
-                            group_reads_record: Option<usize>,
-                            merged: usize,
-                            filled: bool,
-                            windows: u64,
-                            chain_charges: &'a Charges,
-                            chain_layer: &'a mut ShardedChainLayerPass,
-                            fill_stage: &'a mut ShardedGroupedStage,
-                            place_residuals: &'a [Tensor],
-                            front_shared_inputs: &'a [Option<Tensor>],
-                            pending: Option<NativeGraphSequence>,
-                            completions: Vec<NativeGraphCompletion>,
-                            accepted_dma_pass_fences: Vec<seismic::TransferSync>,
-                            any_unfenced: bool,
-                            saved_partials: Vec<Option<Tensor>>,
-                        }
-
-                        fn run_chain_rank_pass(w: &mut ChainRankPassWork<'_>) -> Result<(), String> {
-                            let r_idx = w.r_idx;
-                            let layer_idx = w.layer_idx;
-                            let num_places = w.chunk_lens.len();
-                            let chunk_rows = w.chunk_rows;
-                            let chain_rows = chunk_rows * (w.chain_layer.front_slots.len() as u64);
-                            let pass_places = w.pass_places;
-                            let pass_rows = chunk_rows * (pass_places as u64);
-                            let tier_copy_dma = w.bank.tier_copy_dma();
-                            let grouped_layer_idx = w.chain_layer.layer_index;
-                            let group_first_seq = w.step_seqs[0];
-                            let early = w.device.backend() == seismic::BackendName::Cuda
-                                && w.device.has_side_queue();
-                            let sets: Vec<std::ops::Range<usize>> =
-                                crate::programs::native_target_graph::Passes::with_launches(
-                                    pass_places,
-                                )
-                                .sets(num_places, w.merged)
-                                .collect();
-                            let shared_set_generation = w.windows == 1;
-
-                            for set in sets {
-                                let is_last_set = set.end == num_places;
-                                let closes_generation = !shared_set_generation || is_last_set;
-                                let set_first_row = (set.start as u64) * chunk_rows;
-                                let set_last_end = ((set.end - 1) as u64) * chunk_rows
-                                    + (w.chunk_lens[set.end - 1] as u64);
-                                let actual_set_rows = set_last_end - set_first_row;
-                                let view_start =
-                                    set_first_row.min(chain_rows.saturating_sub(pass_rows));
-                                let local_first = set_first_row - view_start;
-
-                                for window in 0..w.windows {
-                                    if w.filled && !tier_copy_dma {
-                                        let set_len = set.end - set.start;
-                                        for (idx_in_set, place) in set.clone().enumerate() {
-                                            let step_seq = w.step_seqs[place];
-                                            let place_rows = w.chunk_lens[place] as u64;
-                                            w.bank.fill_followed(
-                                                step_seq,
-                                                grouped_layer_idx,
-                                                window,
-                                                !early && idx_in_set + 1 < set_len,
-                                            );
-                                            let mut bindings = w.fill_stage.bound.bindings();
-                                            w.fill_stage.bank_ports.bind_step(
-                                                w.charges,
-                                                w.bank,
-                                                &mut w.fill_stage.slot,
-                                                &mut bindings,
-                                                step_seq,
-                                                place_rows,
-                                                Some(window),
-                                                place,
-                                                None,
-                                            )?;
-                                            let fill_outputs = w
-                                                .fill_stage
-                                                .outputs
-                                                .take()
-                                                .ok_or_else(|| {
-                                                    format!(
-                                                        "rank {r_idx} layer {layer_idx} chain fill outputs missing"
-                                                    )
-                                                })?;
-                                            let ready = w
-                                                .fill_stage
-                                                .slot
-                                                .attach(bindings, fill_outputs)
-                                                .map_err(|e| {
-                                                    format!("attach chain fill {layer_idx}: {e}")
-                                                })?;
-                                            if early {
-                                                if let Some(prev_seq) = w.pending.take() {
-                                                    if !prev_seq.is_empty() {
-                                                        match prev_seq.submit() {
-                                                            Ok(comp) if comp.has_issue_failure() => {
-                                                                if let Err(e) = comp.wait() {
-                                                                    if matches!(
-                                                                        classify_launch_error(&e),
-                                                                        FailedRankDisposition::Uncertain
-                                                                    ) {
-                                                                        w.any_unfenced = true;
-                                                                    }
-                                                                    return Err(format!(
-                                                                        "chain pre-fill flush issue: {e}"
-                                                                    ));
-                                                                }
-                                                                return Err(
-                                                                    "chain pre-fill flush issue failure"
-                                                                        .into(),
-                                                                );
-                                                            }
-                                                            Ok(comp) => w.completions.push(comp),
-                                                            Err(e) => {
-                                                                if matches!(
-                                                                    classify_launch_error(&e),
-                                                                    FailedRankDisposition::Uncertain
-                                                                ) {
-                                                                    w.any_unfenced = true;
-                                                                }
-                                                                return Err(format!(
-                                                                    "submit chain pre-fill flush: {e}"
-                                                                ));
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                let mut fill_seq =
-                                                    w.device.native_sequence(NativeQueue::Fill);
-                                                let out = ready.queue(&mut fill_seq).map_err(|e| {
-                                                    format!("queue chain fill {layer_idx}: {e}")
-                                                })?;
-                                                w.fill_stage.bank_ports.register_parks(
-                                                    w.bank,
-                                                    step_seq,
-                                                    Some(window),
-                                                    &out,
-                                                )?;
-                                                w.fill_stage.outputs = Some(out);
-                                                match fill_seq.submit() {
-                                                    Ok(comp) if comp.has_issue_failure() => {
-                                                        if let Err(e) = comp.wait() {
-                                                            if matches!(
-                                                                classify_launch_error(&e),
-                                                                FailedRankDisposition::Uncertain
-                                                            ) {
-                                                                w.any_unfenced = true;
-                                                            }
-                                                            return Err(format!(
-                                                                "chain fill issue: {e}"
-                                                            ));
-                                                        }
-                                                        return Err("chain fill issue failure".into());
-                                                    }
-                                                    Ok(comp) => w.completions.push(comp),
-                                                    Err(e) => {
-                                                        if matches!(
-                                                            classify_launch_error(&e),
-                                                            FailedRankDisposition::Uncertain
-                                                        ) {
-                                                            w.any_unfenced = true;
-                                                        }
-                                                        return Err(format!(
-                                                            "submit chain fill {layer_idx}: {e}"
-                                                        ));
-                                                    }
-                                                }
-                                            } else {
-                                                let seq = w.pending.get_or_insert_with(|| {
-                                                    w.device.native_sequence(NativeQueue::Compute)
-                                                });
-                                                let out = ready.queue(seq).map_err(|e| {
-                                                    format!("queue chain fill {layer_idx}: {e}")
-                                                })?;
-                                                w.fill_stage.bank_ports.register_parks(
-                                                    w.bank,
-                                                    step_seq,
-                                                    Some(window),
-                                                    &out,
-                                                )?;
-                                                w.fill_stage.outputs = Some(out);
-                                            }
-                                            recycle_outputs(
-                                                &mut w.fill_stage.outputs,
-                                                &w.fill_stage.plan,
-                                            )?;
-                                        }
-                                    }
-
-                                    let mut tracked_pass: Option<ShardedTrackedPrefillPass> = None;
-                                    if w.filled && tier_copy_dma {
-                                        for place in set.clone() {
-                                            let ready = w
-                                                .bank
-                                                .transport()
-                                                .take_prefill_sync(
-                                                    grouped_layer_idx,
-                                                    w.step_seqs[place],
-                                                    window,
-                                                )
-                                                .map_err(|e| {
-                                                    format!(
-                                                        "rank {r_idx} layer {layer_idx} place {place} window {window} take_prefill_sync: {e}"
-                                                    )
-                                                })?;
-                                            if tracked_pass.is_none() {
-                                                tracked_pass = Some(ShardedTrackedPrefillPass::new(
-                                                    Arc::clone(w.bank),
-                                                    crate::experts::transport::PassKey {
-                                                        generation: ready.generation,
-                                                        group: group_first_seq,
-                                                        layer: grouped_layer_idx,
-                                                        set_start: if shared_set_generation {
-                                                            0
-                                                        } else {
-                                                            set.start
-                                                        },
-                                                        window,
-                                                    },
-                                                    closes_generation,
-                                                ));
-                                            }
-                                            let seq = w.pending.get_or_insert_with(|| {
-                                                w.device.native_sequence(NativeQueue::Compute)
-                                            });
-                                            for sync in ready.syncs {
-                                                seq.follow_transfer(sync).map_err(|e| {
-                                                    format!("chain pass follow_transfer: {e}")
-                                                })?;
-                                            }
-                                        }
-                                    }
-
-                                    let split_view = &w.chain_layer.split_view;
-                                    let mut bindings = w.chain_layer.pass.bound.bindings();
-                                    for (port, buf) in w
-                                        .chain_layer
-                                        .pass_ports
-                                        .crossing
-                                        .iter()
-                                        .zip(split_view.crossing.pass().iter())
-                                    {
-                                        let sliced = buf
-                                            .slice_leading(view_start, view_start + pass_rows)
-                                            .map_err(|e| format!("slice chain pass crossing: {e}"))?;
-                                        bindings
-                                            .set(w.chain_charges, port, &sliced)
-                                            .map_err(|e| format!("bind chain pass crossing: {e}"))?;
-                                    }
-                                    bindings
-                                        .set(
-                                            w.chain_charges,
-                                            &w.chain_layer.pass_ports.experts,
-                                            &split_view.merged.experts,
-                                        )
-                                        .map_err(|e| format!("bind chain pass experts: {e}"))?;
-                                    let inv_sliced = split_view
-                                        .merged
-                                        .inverse
-                                        .slice_leading(view_start, view_start + pass_rows)
-                                        .map_err(|e| format!("slice chain pass inverse: {e}"))?;
-                                    bindings
-                                        .set(
-                                            w.chain_charges,
-                                            &w.chain_layer.pass_ports.inverse,
-                                            &inv_sliced,
-                                        )
-                                        .map_err(|e| format!("bind chain pass inverse: {e}"))?;
-                                    let rows_t = split_view
-                                        .merged
-                                        .table
-                                        .slice_leading(actual_set_rows, actual_set_rows + 1)
-                                        .map_err(|e| format!("slice chain pass rows: {e}"))?;
-                                    let first_t = split_view
-                                        .merged
-                                        .table
-                                        .slice_leading(local_first, local_first + 1)
-                                        .map_err(|e| format!("slice chain pass first: {e}"))?;
-                                    bindings
-                                        .set(w.chain_charges, &w.chain_layer.pass_ports.rows, &rows_t)
-                                        .map_err(|e| format!("bind chain pass rows: {e}"))?;
-                                    bindings
-                                        .set(
-                                            w.chain_charges,
-                                            &w.chain_layer.pass_ports.first,
-                                            &first_t,
-                                        )
-                                        .map_err(|e| format!("bind chain pass first: {e}"))?;
-                                    let reads_at = w
-                                        .group_reads_record
-                                        .map(|rec| w.bank.group_reads_at(rec, set.start));
-                                    w.chain_layer.pass.bank_ports.bind_step(
-                                        w.chain_charges,
-                                        w.bank,
-                                        &mut w.chain_layer.pass.slot,
-                                        &mut bindings,
-                                        w.step_seqs[set.start],
-                                        actual_set_rows,
-                                        Some(window),
-                                        set.start,
-                                        reads_at,
-                                    )?;
-                                    let pass_outputs = w
-                                        .chain_layer
-                                        .pass
-                                        .outputs
-                                        .take()
-                                        .ok_or_else(|| {
-                                            format!(
-                                                "rank {r_idx} layer {layer_idx} chain pass outputs missing"
-                                            )
-                                        })?;
-                                    let seq = w.pending.get_or_insert_with(|| {
-                                        w.device.native_sequence(NativeQueue::Compute)
-                                    });
-                                    let out = w
-                                        .chain_layer
-                                        .pass
-                                        .slot
-                                        .attach(bindings, pass_outputs)
-                                        .map_err(|e| format!("attach chain pass {layer_idx}: {e}"))?
-                                        .queue(seq)
-                                        .map_err(|e| format!("queue chain pass {layer_idx}: {e}"))?;
-                                    w.chain_layer.pass.bank_ports.register_parks(
-                                        w.bank,
-                                        w.step_seqs[set.start],
-                                        Some(window),
-                                        &out,
-                                    )?;
-                                    w.chain_layer.pass.outputs = Some(out);
-                                    recycle_outputs(
-                                        &mut w.chain_layer.pass.outputs,
-                                        &w.chain_layer.pass.plan,
-                                    )?;
-
-                                    if let Some(mut tracked) = tracked_pass {
-                                        let pass_seq = w
-                                            .pending
-                                            .take()
-                                            .expect("pass sequence present after queueing Pass");
-                                        let outcome = pass_seq
-                                            .submit_signaled()
-                                            .map(|(comp, fence)| {
-                                                let issue_fail = comp.has_issue_failure();
-                                                (comp, fence, issue_fail)
-                                            })
-                                            .map_err(|e| {
-                                                (classify_launch_error(&e), e.to_string())
-                                            });
-                                        finalize_tracked_dma_pass_submit(
-                                            layer_idx,
-                                            outcome,
-                                            &mut w.accepted_dma_pass_fences,
-                                            &mut w.any_unfenced,
-                                            |action| match action {
-                                                GroupedPassAction::Accept(comp) => {
-                                                    tracked.submitted = true;
-                                                    if tracked.closes_generation {
-                                                        tracked
-                                                            .bank
-                                                            .track_pass_completion(tracked.key, comp);
-                                                    } else {
-                                                        tracked
-                                                            .bank
-                                                            .register_pass_reader(tracked.key, comp);
-                                                    }
-                                                    tracked.finalized = true;
-                                                }
-                                                GroupedPassAction::CloseEmpty => {
-                                                    tracked.close_empty()
-                                                }
-                                                GroupedPassAction::Quarantine => {
-                                                    tracked.quarantine()
-                                                }
-                                            },
-                                            |comp| {
-                                                comp.wait().map_err(|e| {
-                                                    (classify_launch_error(&e), e.to_string())
-                                                })
-                                            },
-                                        )?;
-                                    }
-                                }
-
-                                // If another pass set follows on this rank, materialize
-                                // `Combine` for places in `set` into temporary `saved_partials`
-                                // before the next set overwrites `merged.experts`.
-                                if !is_last_set {
-                                    for place in set {
-                                        let place_rows = w.chunk_lens[place] as u64;
-                                        let row_start = (place as u64) * chunk_rows;
-                                        let row_end = row_start + place_rows;
-                                        let split_view = &w.chain_layer.split_view;
-                                        let (combine, hidden_in, back_ports, combine_out) =
-                                            if place_rows == chunk_rows {
-                                                (
-                                                    &mut w.chain_layer.combine,
-                                                    w.chain_layer.combine_hidden_in.as_ref(),
-                                                    &w.chain_layer.combine_back_ports,
-                                                    &w.chain_layer.combine_output,
-                                                )
-                                            } else {
-                                                let tc = w
-                                                    .chain_layer
-                                                    .tail_combine
-                                                    .as_mut()
-                                                    .expect("tail combine ensured");
-                                                (
-                                                    &mut tc.combine,
-                                                    tc.combine_hidden_in.as_ref(),
-                                                    &tc.combine_back_ports,
-                                                    &tc.combine_output,
-                                                )
-                                            };
-                                        let mut bindings = combine.bound.bindings();
-                                        if let Some(h_port) = hidden_in {
-                                            let shared_in = resolve_grouped_combine_hidden(
-                                                w.front_shared_inputs[place].as_ref(),
-                                                &w.place_residuals[place],
-                                            );
-                                            bindings
-                                                .set(w.chain_charges, h_port, shared_in)
-                                                .map_err(|e| {
-                                                    format!("bind chain combine hidden: {e}")
-                                                })?;
-                                        }
-                                        for (port, buf) in back_ports
-                                            .crossing
-                                            .iter()
-                                            .zip(split_view.crossing.back().iter())
-                                        {
-                                            let sliced = buf
-                                                .slice_leading(row_start, row_end)
-                                                .map_err(|e| {
-                                                    format!("slice chain combine crossing: {e}")
-                                                })?;
-                                            bindings
-                                                .set(w.chain_charges, port, &sliced)
-                                                .map_err(|e| {
-                                                    format!("bind chain combine crossing: {e}")
-                                                })?;
-                                        }
-                                        bindings
-                                            .set(
-                                                w.chain_charges,
-                                                &back_ports.experts,
-                                                &split_view.merged.experts,
-                                            )
-                                            .map_err(|e| {
-                                                format!("bind chain combine experts: {e}")
-                                            })?;
-                                        let inv_sliced = split_view
-                                            .merged
-                                            .inverse
-                                            .slice_leading(row_start, row_end)
-                                            .map_err(|e| {
-                                                format!("slice chain combine inverse: {e}")
-                                            })?;
-                                        bindings
-                                            .set(w.chain_charges, &back_ports.inverse, &inv_sliced)
-                                            .map_err(|e| {
-                                                format!("bind chain combine inverse: {e}")
-                                            })?;
-                                        combine.bank_ports.bind_step(
-                                            w.chain_charges,
-                                            w.bank,
-                                            &mut combine.slot,
-                                            &mut bindings,
-                                            w.step_seqs[place],
-                                            place_rows,
-                                            None,
-                                            place,
-                                            None,
-                                        )?;
-                                        let out_slot = combine
-                                            .outputs
-                                            .take()
-                                            .expect("chain combine outputs");
-                                        let seq = w.pending.get_or_insert_with(|| {
-                                            w.device.native_sequence(NativeQueue::Compute)
-                                        });
-                                        let out = combine
-                                            .slot
-                                            .attach(bindings, out_slot)
-                                            .map_err(|e| {
-                                                format!("attach chain combine {layer_idx}: {e}")
-                                            })?
-                                            .queue(seq)
-                                            .map_err(|e| {
-                                                format!("queue chain combine {layer_idx}: {e}")
-                                            })?;
-                                        combine.bank_ports.register_parks(
-                                            w.bank,
-                                            w.step_seqs[place],
-                                            None,
-                                            &out,
-                                        )?;
-                                        let out_t = out
-                                            .exported(combine_out)
-                                            .ok_or("chain combine did not export output")?;
-                                        let saved = Tensor::zeros(
-                                            w.chain_charges,
-                                            Element::f32(),
-                                            out_t.extents(),
-                                        )
-                                        .map_err(|e| format!("alloc chain saved partial: {e}"))?;
-                                        enqueue_f32_copy_with(
-                                            w.device,
-                                            w.chain_charges,
-                                            w.copy_kernel,
-                                            &out_t,
-                                            &saved,
-                                            seq,
-                                        )?;
-                                        drop(out_t);
-                                        combine.outputs = Some(out);
-                                        recycle_outputs(&mut combine.outputs, &combine.plan)?;
-                                        w.saved_partials[place] = Some(saved);
-                                    }
-                                }
-                            }
-                            Ok(())
-                        }
-
-                        let run_concurrently = p > 1 && rank_filled.iter().any(|&f| f);
-                        let mut works: Vec<ChainRankPassWork<'_>> = Vec::with_capacity(p);
-                        for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
-                            let bank = rank.bank.as_ref().expect("streamed rank bank");
-                            let step_seqs: Vec<u64> = bank_steps[r_idx]
-                                .as_ref()
-                                .expect("bank steps")
-                                .iter()
-                                .map(|s| s.sequence())
-                                .collect();
-                            let chain_group =
-                                rank.chain_pass_group.as_mut().expect("chain pass group");
-                            let chain_pass_places = chain_group.pass_places;
-                            let chain_charges: &Charges = &chain_group.charges;
-                            let chain_layer = chain_group.layers[layer_idx]
-                                .as_mut()
-                                .expect("chain grouped layer");
-                            let g = rank
-                                .graphs
-                                .get_mut(&full_class_key)
-                                .expect("graphs ensured");
-                            let ShardedFfnGraph::GroupedStreamed(grouped) =
-                                g.layers[layer_idx].ffn.as_mut().expect("grouped ffn")
-                            else {
-                                unreachable!();
-                            };
-                            works.push(ChainRankPassWork {
-                                r_idx,
-                                layer_idx,
-                                chunk_rows: chunk_rows as u64,
-                                pass_places: chain_pass_places,
-                                chunk_lens: &chunk_lens,
-                                device: &rank.device,
-                                charges: &rank.charges,
-                                copy_kernel: rank
-                                    .f32_copy_kernel
-                                    .as_ref()
-                                    .expect("f32_copy prepared"),
-                                bank,
-                                step_seqs,
-                                group_reads_record: bank_group_reads[r_idx],
-                                merged: bank_merges[r_idx][layer_idx],
-                                filled: rank_filled[r_idx],
-                                windows: rank_windows[r_idx],
-                                chain_charges,
-                                chain_layer,
-                                fill_stage: &mut grouped.fill,
-                                place_residuals: &place_residuals[r_idx],
-                                front_shared_inputs: &front_shared_inputs[r_idx],
-                                pending: pending[r_idx].take(),
-                                completions: Vec::new(),
-                                accepted_dma_pass_fences: Vec::new(),
-                                any_unfenced: false,
-                                saved_partials: vec![None; num_places],
-                            });
-                        }
-
-                        let pass_results: Vec<Result<(), String>> = if run_concurrently {
-                            let (first, rest) = works.split_first_mut().expect("p > 1");
-                            std::thread::scope(|scope| {
-                                let mut handles = Vec::with_capacity(rest.len());
-                                for w in rest.iter_mut() {
-                                    let r_idx = w.r_idx;
-                                    let spawned = seismic_threads::spawn_scoped(
-                                        scope,
-                                        format!("mesh-chain-pass-r{r_idx}"),
-                                        move || run_chain_rank_pass(w),
-                                    );
-                                    handles.push((r_idx, spawned));
-                                }
-                                let mut res = Vec::with_capacity(p);
-                                res.push(run_chain_rank_pass(first));
-                                for (r_idx, spawned) in handles {
-                                    match spawned {
-                                        Ok(h) => res.push(h.join().unwrap_or_else(|_| {
-                                            Err("chain grouped pass worker panicked".to_string())
-                                        })),
-                                        Err(e) => res.push(Err(format!(
-                                            "spawn chain grouped pass rank {r_idx}: {e}"
-                                        ))),
-                                    }
-                                }
-                                res
-                            })
-                        } else {
-                            works.iter_mut().map(run_chain_rank_pass).collect()
-                        };
-
-                        let mut saved_partials_all: Vec<Vec<Option<Tensor>>> =
-                            Vec::with_capacity(p);
-                        for w in works {
-                            let r_idx = w.r_idx;
-                            pending[r_idx] = w.pending;
-                            completions.extend(w.completions);
-                            accepted_dma_pass_fences.extend(w.accepted_dma_pass_fences);
-                            any_unfenced |= w.any_unfenced;
-                            saved_partials_all.push(w.saved_partials);
-                        }
-                        for res in pass_results {
-                            res?;
-                        }
-
-                        // Phase (iii): Per-place `Split::Combine` + AllReduce -> updates
-                        // `place_residuals[r][place]`.
-                        for place in 0..num_places {
-                            let ck = place_class_key(place);
-                            let place_rows = chunk_lens[place] as u64;
-                            let place_elems = chunk_lens[place] * (self.hidden as usize);
-                            let place_use_ce = use_copy_engine_ar && chunk_lens[place] >= 32;
-                            let row_start = (place as u64) * (chunk_rows as u64);
-                            let row_end = row_start + place_rows;
-                            let hc_red_ptrs: Vec<u64> = if has_reduced_buf {
-                                self.ranks
-                                    .iter()
-                                    .map(|r| {
-                                        r.graphs
-                                            .get(&ck)
-                                            .expect("graphs ensured")
-                                            .hc_reduced_buf
-                                            .as_ref()
-                                            .expect("hc_reduced_buf")
-                                            .device_address()
-                                    })
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
-                            let step_joins: Vec<Option<Tensor>> = (0..p)
-                                .map(|r| ffn_joins[r][place].take())
-                                .collect();
-                            let mut step_res: Vec<Tensor> = (0..p)
-                                .map(|r| place_residuals[r][place].clone())
-                                .collect();
-                            let mut step_res_ptrs: Vec<u64> =
-                                (0..p).map(|r| place_residual_ptrs[r][place]).collect();
-
-                            for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
-                                if let Some(saved_t) = saved_partials_all[r_idx][place].as_ref() {
-                                    if is_sharded {
-                                        partial_ptrs[r_idx] = saved_t.device_address();
-                                        if need_partial_tensor {
-                                            partial_tensors[r_idx] = Some(saved_t.clone());
-                                        }
-                                    } else {
-                                        let chain_charges = &rank
-                                            .chain_pass_group
-                                            .as_ref()
-                                            .expect("chain pass group")
-                                            .charges;
-                                        let seq = pending[r_idx].get_or_insert_with(|| {
-                                            rank.device.native_sequence(NativeQueue::Compute)
-                                        });
-                                        enqueue_f32_copy_with(
-                                            &rank.device,
-                                            chain_charges,
-                                            rank.f32_copy_kernel
-                                                .as_ref()
-                                                .expect("f32_copy prepared"),
-                                            saved_t,
-                                            &place_residuals[r_idx][place],
-                                            seq,
-                                        )?;
-                                    }
-                                    continue;
-                                }
-                                let bank = rank.bank.as_ref().expect("streamed rank bank");
-                                let step_seq = bank_steps[r_idx]
-                                    .as_ref()
-                                    .expect("bank steps")[place]
-                                    .sequence();
-                                let chain_group =
-                                    rank.chain_pass_group.as_mut().expect("chain pass group");
-                                let chain_charges = &chain_group.charges;
-                                let chain_layer = chain_group.layers[layer_idx]
-                                    .as_mut()
-                                    .expect("chain grouped layer");
-                                let split_view = &chain_layer.split_view;
-                                let (combine, hidden_in, back_ports, combine_out) =
-                                    if place_rows == chunk_rows as u64 {
-                                        (
-                                            &mut chain_layer.combine,
-                                            chain_layer.combine_hidden_in.as_ref(),
-                                            &chain_layer.combine_back_ports,
-                                            &chain_layer.combine_output,
-                                        )
-                                    } else {
-                                        let tc = chain_layer
-                                            .tail_combine
-                                            .as_mut()
-                                            .expect("tail combine ensured");
-                                        (
-                                            &mut tc.combine,
-                                            tc.combine_hidden_in.as_ref(),
-                                            &tc.combine_back_ports,
-                                            &tc.combine_output,
-                                        )
-                                    };
-                                let mut bindings = combine.bound.bindings();
-                                if let Some(h_port) = hidden_in {
-                                    let shared_in = resolve_grouped_combine_hidden(
-                                        front_shared_inputs[r_idx][place].as_ref(),
-                                        &place_residuals[r_idx][place],
-                                    );
-                                    bindings
-                                        .set(chain_charges, h_port, shared_in)
-                                        .map_err(|e| format!("bind chain combine hidden: {e}"))?;
-                                }
-                                for (port, buf) in back_ports
-                                    .crossing
-                                    .iter()
-                                    .zip(split_view.crossing.back().iter())
-                                {
-                                    let sliced = buf
-                                        .slice_leading(row_start, row_end)
-                                        .map_err(|e| format!("slice chain combine crossing: {e}"))?;
-                                    bindings
-                                        .set(chain_charges, port, &sliced)
-                                        .map_err(|e| format!("bind chain combine crossing: {e}"))?;
-                                }
-                                bindings
-                                    .set(
-                                        chain_charges,
-                                        &back_ports.experts,
-                                        &split_view.merged.experts,
-                                    )
-                                    .map_err(|e| format!("bind chain combine experts: {e}"))?;
-                                let inv_sliced = split_view
-                                    .merged
-                                    .inverse
-                                    .slice_leading(row_start, row_end)
-                                    .map_err(|e| format!("slice chain combine inverse: {e}"))?;
-                                bindings
-                                    .set(chain_charges, &back_ports.inverse, &inv_sliced)
-                                    .map_err(|e| format!("bind chain combine inverse: {e}"))?;
-                                combine.bank_ports.bind_step(
-                                    chain_charges,
-                                    bank,
-                                    &mut combine.slot,
-                                    &mut bindings,
-                                    step_seq,
-                                    place_rows,
-                                    None,
-                                    place,
-                                    None,
-                                )?;
-                                let out_slot = combine
-                                    .outputs
-                                    .take()
-                                    .expect("chain combine outputs");
-                                let seq = pending[r_idx].get_or_insert_with(|| {
-                                    rank.device.native_sequence(NativeQueue::Compute)
-                                });
-                                let out = combine
-                                    .slot
-                                    .attach(bindings, out_slot)
-                                    .map_err(|e| format!("attach chain combine {layer_idx}: {e}"))?
-                                    .queue(seq)
-                                    .map_err(|e| format!("queue chain combine {layer_idx}: {e}"))?;
-                                combine.bank_ports.register_parks(
-                                    bank,
-                                    step_seq,
-                                    None,
-                                    &out,
-                                )?;
-                                let out_t = out
-                                    .exported(combine_out)
-                                    .ok_or("chain combine did not export output")?;
-                                if is_sharded {
-                                    partial_ptrs[r_idx] = out_t.device_address();
-                                    if need_partial_tensor {
-                                        partial_tensors[r_idx] = Some(out_t);
-                                    }
-                                } else {
-                                    enqueue_f32_copy_with(
-                                        &rank.device,
-                                        chain_charges,
-                                        rank.f32_copy_kernel
-                                            .as_ref()
-                                            .expect("f32_copy prepared"),
-                                        &out_t,
-                                        &place_residuals[r_idx][place],
-                                        seq,
-                                    )?;
-                                }
-                                combine.outputs = Some(out);
-                            }
-
-                            if is_sharded {
-                                flush_rank_sequences(
-                                    &mut pending,
-                                    &mut pending_ngram_indices,
-                                    &mut completions,
-                                    &mut queued_ngram_reads,
-                                    &mut any_unfenced,
-                                )?;
-                                self.finish_sublayer_all_reduce(
-                                    ck,
-                                    layer_idx,
-                                    place_elems,
-                                    false,
-                                    is_hc,
-                                    ffn_has_pn,
-                                    streams.as_deref(),
-                                    place_use_ce,
-                                    &mut copy_engine_used,
-                                    &partial_ptrs,
-                                    &mut partial_tensors,
-                                    &step_joins,
-                                    &hc_red_ptrs,
-                                    &mut pending,
-                                    &mut step_res,
-                                    &mut step_res_ptrs,
-                                    &mut completions,
-                                )?;
-                                // Copy back to owned `place_residuals[r][place]` if
-                                // `hc_join` / `post_norm` wrote to `output_arenas`.
-                                for (r_idx, rank) in self.ranks.iter().enumerate() {
-                                    if step_res_ptrs[r_idx] != place_residual_ptrs[r_idx][place] {
-                                        let chain_charges = &rank
-                                            .chain_pass_group
-                                            .as_ref()
-                                            .expect("chain pass group")
-                                            .charges;
-                                        let seq = pending[r_idx].get_or_insert_with(|| {
-                                            rank.device.native_sequence(NativeQueue::Compute)
-                                        });
-                                        enqueue_f32_copy_with(
-                                            &rank.device,
-                                            chain_charges,
-                                            rank.f32_copy_kernel
-                                                .as_ref()
-                                                .expect("f32_copy prepared"),
-                                            &step_res[r_idx],
-                                            &place_residuals[r_idx][place],
-                                            seq,
-                                        )?;
-                                    }
-                                }
-                            }
-                            drop(step_res);
-                            drop(step_joins);
-                            for pt in &mut partial_tensors {
-                                *pt = None;
-                            }
-                            for rank in self.ranks.iter_mut() {
-                                let chain_layer = rank
-                                    .chain_pass_group
-                                    .as_mut()
-                                    .expect("chain pass group")
-                                    .layers[layer_idx]
-                                    .as_mut()
-                                    .expect("chain grouped layer");
-                                if place_rows == chunk_rows as u64 {
-                                    recycle_outputs(
-                                        &mut chain_layer.combine.outputs,
-                                        &chain_layer.combine.plan,
-                                    )?;
-                                } else if let Some(tc) = &mut chain_layer.tail_combine {
-                                    recycle_outputs(&mut tc.combine.outputs, &tc.combine.plan)?;
-                                }
-                                let g = rank.graphs.get_mut(&ck).expect("graphs ensured");
-                                if let Some(ffn) = &mut g.layers[layer_idx].ffn {
-                                    ffn.recycle_post()?;
-                                }
-                            }
-                        }
-
-                        // Keep any multi-set saved partials alive until GPU wait, drop
-                        // layer-scoped `Front` exports, and recycle `front_outputs` so the
-                        // next layer can reuse `front_output_arenas` in FIFO stream order.
-                        for rank_saved in saved_partials_all {
-                            for t in rank_saved.into_iter().flatten() {
-                                step_kept_tensors.push(t);
-                            }
-                        }
-                        drop(front_shared_inputs);
-                        drop(ffn_joins);
-                        for rank in self.ranks.iter_mut() {
-                            let chain_layer = rank
-                                .chain_pass_group
-                                .as_mut()
-                                .expect("chain pass group")
-                                .layers[layer_idx]
-                                .as_mut()
-                                .expect("chain grouped layer");
-                            for out_opt in &mut chain_layer.front_outputs {
-                                if let Some(out) = out_opt.take() {
-                                    *out_opt = Some(
-                                        out.reuse()
-                                            .map_err(|e| format!("recycle chain front: {e}"))?,
-                                    );
-                                }
-                            }
-                            if has_tail_class {
-                                let g = rank
-                                    .graphs
-                                    .get_mut(&tail_class_key)
-                                    .expect("tail graphs ensured");
-                                if let Some(ShardedFfnGraph::GroupedStreamed(fg)) =
-                                    g.layers[layer_idx].ffn.as_mut()
-                                {
-                                    recycle_outputs(&mut fg.front.outputs, &fg.front.plan)?;
-                                }
-                            }
-                        }
+                        let front = self.run_chain_grouped_ffn_front(
+                            &plan,
+                            &mut state,
+                            layer_idx,
+                            &place_shortcuts,
+                        )?;
+                        let saved_partials_all =
+                            self.run_chain_grouped_ffn_pass(&plan, &mut state, layer_idx, &front)?;
+                        self.run_chain_grouped_ffn_combine(
+                            &plan,
+                            &mut state,
+                            ffn_spec,
+                            front,
+                            saved_partials_all,
+                        )?;
                     } else {
-                        // Dense / non-grouped FFN layer inside a hybrid model.
-                        for place in 0..num_places {
-                            let ck = place_class_key(place);
-                            let place_rows = chunk_lens[place] as u64;
-                            let place_elems = chunk_lens[place] * (self.hidden as usize);
-                            let place_use_ce = use_copy_engine_ar && chunk_lens[place] >= 32;
-                            let hc_red_ptrs: Vec<u64> = if has_reduced_buf {
-                                self.ranks
-                                    .iter()
-                                    .map(|r| {
-                                        r.graphs
-                                            .get(&ck)
-                                            .expect("graphs ensured")
-                                            .hc_reduced_buf
-                                            .as_ref()
-                                            .expect("hc_reduced_buf")
-                                            .device_address()
-                                    })
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
-                            let mut ffn_joins: Vec<Option<Tensor>> = vec![None; p];
-                            let mut step_res: Vec<Tensor> = (0..p)
-                                .map(|r| place_residuals[r][place].clone())
-                                .collect();
-                            let mut step_res_ptrs: Vec<u64> =
-                                (0..p).map(|r| place_residual_ptrs[r][place]).collect();
-
-                            for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
-                                let seq = pending[r_idx].get_or_insert_with(|| {
-                                    rank.device.native_sequence(NativeQueue::Compute)
-                                });
-                                let step_seq = bank_steps[r_idx]
-                                    .as_ref()
-                                    .map(|steps| steps[place].sequence());
-                                let mut rank_flight = Vec::with_capacity(1);
-                                let ffn_out = queue_whole_ffn_with_probe(
-                                    rank,
-                                    FfnSlotLoc::RowClass(ck),
-                                    layer_idx,
-                                    place_rows,
-                                    &step_res[r_idx],
-                                    place_pre[r_idx][place].as_ref(),
-                                    None,
-                                    step_seq,
-                                    Some(&mut rank_flight),
-                                    None,
-                                    &mut Vec::new(),
-                                    &mut Vec::new(),
-                                    seq,
-                                )?;
-                                ffn_joins[r_idx] = ffn_out.join;
-                                if let Some(p_out) = ffn_out.pre {
-                                    let chain_charges = &rank
-                                        .chain_pass_group
-                                        .as_ref()
-                                        .expect("chain pass group")
-                                        .charges;
-                                    let owned_pre = Tensor::zeros(
-                                        chain_charges,
-                                        Element::f32(),
-                                        p_out.extents(),
-                                    )
-                                    .map_err(|e| format!("alloc chain dense ffn pre: {e}"))?;
-                                    enqueue_f32_copy_with(
-                                        &rank.device,
-                                        chain_charges,
-                                        rank.f32_copy_kernel
-                                            .as_ref()
-                                            .expect("f32_copy prepared"),
-                                        &p_out,
-                                        &owned_pre,
-                                        seq,
-                                    )?;
-                                    place_pre[r_idx][place] = Some(owned_pre);
-                                }
-                                if is_sharded {
-                                    partial_ptrs[r_idx] = ffn_out.output.device_address();
-                                    if need_partial_tensor {
-                                        partial_tensors[r_idx] = Some(ffn_out.output);
-                                    }
-                                } else {
-                                    step_res_ptrs[r_idx] = ffn_out.output.device_address();
-                                    step_res[r_idx] = ffn_out.output;
-                                }
-                            }
-                            if is_sharded {
-                                flush_rank_sequences(
-                                    &mut pending,
-                                    &mut pending_ngram_indices,
-                                    &mut completions,
-                                    &mut queued_ngram_reads,
-                                    &mut any_unfenced,
-                                )?;
-                                self.finish_sublayer_all_reduce(
-                                    ck,
-                                    layer_idx,
-                                    place_elems,
-                                    false,
-                                    is_hc,
-                                    ffn_has_pn,
-                                    streams.as_deref(),
-                                    place_use_ce,
-                                    &mut copy_engine_used,
-                                    &partial_ptrs,
-                                    &mut partial_tensors,
-                                    &ffn_joins,
-                                    &hc_red_ptrs,
-                                    &mut pending,
-                                    &mut step_res,
-                                    &mut step_res_ptrs,
-                                    &mut completions,
-                                )?;
-                            }
-                            for (r_idx, rank) in self.ranks.iter().enumerate() {
-                                if step_res_ptrs[r_idx] != place_residual_ptrs[r_idx][place] {
-                                    let chain_charges = &rank
-                                        .chain_pass_group
-                                        .as_ref()
-                                        .expect("chain pass group")
-                                        .charges;
-                                    let seq = pending[r_idx].get_or_insert_with(|| {
-                                        rank.device.native_sequence(NativeQueue::Compute)
-                                    });
-                                    enqueue_f32_copy_with(
-                                        &rank.device,
-                                        chain_charges,
-                                        rank.f32_copy_kernel
-                                            .as_ref()
-                                            .expect("f32_copy prepared"),
-                                        &step_res[r_idx],
-                                        &place_residuals[r_idx][place],
-                                        seq,
-                                    )?;
-                                }
-                            }
-                            drop(step_res);
-                            drop(ffn_joins);
-                            for pt in &mut partial_tensors {
-                                *pt = None;
-                            }
-                            for rank in self.ranks.iter_mut() {
-                                let g = rank.graphs.get_mut(&ck).expect("graphs ensured");
-                                if let Some(ffn) = &mut g.layers[layer_idx].ffn {
-                                    ffn.recycle()?;
-                                }
-                            }
-                        }
+                        self.run_chain_dense_ffn_layer(
+                            &plan,
+                            &mut state,
+                            ffn_spec,
+                            &place_shortcuts,
+                        )?;
                     }
                 }
             }
 
             // 5c. Exit (optional `hc_collapse` + `readout`) ONLY on the last place.
-            let last_place = num_places - 1;
-            let last_ck = place_class_key(last_place);
-            let mut last_residuals: Vec<Tensor> = (0..p)
-                .map(|r| place_residuals[r][last_place].clone())
-                .collect();
-            if is_hc {
-                for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
-                    let g = rank.graphs.get_mut(&last_ck).expect("graphs ensured");
-                    if let Some(collapse) = &mut g.hc_collapse {
-                        let seq = pending[r_idx].get_or_insert_with(|| {
-                            rank.device.native_sequence(NativeQueue::Compute)
-                        });
-                        let mut b = collapse.bound.bindings();
-                        b.set(&rank.charges, &collapse.streams_in, &last_residuals[r_idx])
-                            .map_err(|e| format!("bind chain hc collapse streams: {e}"))?;
-                        if let (Some(p_port), Some(p_val)) =
-                            (&collapse.pre_in, &place_pre[r_idx][last_place])
-                        {
-                            b.set(&rank.charges, p_port, p_val)
-                                .map_err(|e| format!("bind chain hc collapse pre: {e}"))?;
-                        }
-                        let os = collapse.outputs.take().expect("hc collapse outputs");
-                        let out = collapse
-                            .slot
-                            .attach(b, os)
-                            .map_err(|e| format!("attach chain hc collapse: {e}"))?
-                            .queue(seq)
-                            .map_err(|e| format!("queue chain hc collapse: {e}"))?;
-                        last_residuals[r_idx] = out
-                            .exported(&collapse.hidden_out)
-                            .ok_or("chain hc collapse did not export hidden")?;
-                        collapse.outputs = Some(out);
-                    }
-                }
-            }
-
-            let mut logit_tensors: Vec<Option<Tensor>> = Vec::with_capacity(p);
-            let mut logit_ptrs: Vec<Option<u64>> = Vec::with_capacity(p);
-            let mut logit_counts: Vec<usize> = Vec::with_capacity(p);
-            for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
-                let g = rank.graphs.get_mut(&last_ck).expect("graphs ensured");
-                if let Some(readout) = g.readout.as_mut() {
-                    let mut bindings = readout.bound.bindings();
-                    bindings
-                        .set(&rank.charges, &readout.hidden_in, &last_residuals[r_idx])
-                        .map_err(|e| format!("bind chain readout hidden: {e}"))?;
-                    let out_slot = readout.outputs.take().expect("readout outputs available");
-                    let seq = pending[r_idx]
-                        .get_or_insert_with(|| rank.device.native_sequence(NativeQueue::Compute));
-                    let out = readout
-                        .slot
-                        .attach(bindings, out_slot)
-                        .map_err(|e| format!("attach chain readout: {e}"))?
-                        .queue(seq)
-                        .map_err(|e| format!("queue chain readout: {e}"))?;
-                    let logits_t = out
-                        .exported(&readout.logits_out)
-                        .ok_or("chain readout graph did not export logits")?;
-                    readout.outputs = Some(out);
-                    logit_ptrs.push(Some(logits_t.device_address()));
-                    logit_counts.push(rank.vocab_len as usize);
-                    argmax_participated[r_idx] = true;
-                    logit_tensors.push(Some(logits_t));
-                } else {
-                    logit_ptrs.push(None);
-                    logit_counts.push(0);
-                    logit_tensors.push(None);
-                }
-            }
-            flush_rank_sequences(
-                &mut pending,
-                &mut pending_ngram_indices,
-                &mut completions,
-                &mut queued_ngram_reads,
-                &mut any_unfenced,
-            )?;
-            if !collect_full_logits {
-                if let Some(cuda_streams) = streams.as_deref() {
-                    unsafe {
-                        self.device_group
-                            .collectives()
-                            .enqueue_argmax_f32_on_streams(
-                                &logit_ptrs,
-                                &logit_counts,
-                                cuda_streams,
-                            )
-                            .map_err(|e| format!("enqueue chain device argmax: {e}"))?;
-                    }
-                    argmax_enqueued = true;
-                }
-            }
-            let _ = queued_ngram_reads.finish(true, "chain");
-            Ok((logit_tensors, step_kept_tensors))
+            let logit_tensors = self.run_chain_exit_phase(&plan, &mut state)?;
+            let _ = state.queued_ngram_reads.finish(true, "chain");
+            Ok((logit_tensors, state.step_kept_tensors))
         })();
         let t2 = Instant::now();
 
@@ -24767,6 +24100,1714 @@ impl ShardedMeshExecutor {
                 },
             },
         ))
+    }
+
+    /// Phase 5a of `step_streamed_prompt_chain`: run entry (+ optional
+    /// conditioning + optional `hc_widen`) per place and copy into owned
+    /// `place_residuals[r][place]` buffers so places never alias `entry.outputs`.
+    fn run_chain_entry_phase(
+        &mut self,
+        plan: &ChainStepPlan<'_, '_>,
+        state: &mut ChainStepState<'_>,
+    ) -> Result<(), String> {
+        for place in 0..plan.num_places {
+            let ck = plan.place_class_key(place);
+            let place_len = plan.chunk_lens[place];
+            let tok_start = plan.chain_advance.chunk_offset(place);
+            let place_cond = plan.conditioning.map(|ov| {
+                slice_conditioning_overlays(ov, tok_start, tok_start + place_len, plan.row_bytes)
+            });
+            let place_cond_slice = place_cond.as_deref().filter(|ov| !ov.is_empty());
+
+            for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
+                let g = rank.graphs.get_mut(&ck).expect("graphs ensured");
+                if g.compiled_whole_step.take().is_some() {
+                    recycle_row_class_graphs(g)?;
+                }
+                g.entry
+                    .slot
+                    .write_input(
+                        &g.entry.tokens_port,
+                        &plan.place_entry_token_bytes[r_idx][place],
+                    )
+                    .map_err(|e| format!("write chain entry tokens place {place}: {e}"))?;
+                let bindings = g.entry.bound.bindings();
+                let out_slot = g.entry.outputs.take().expect("entry outputs available");
+                let seq = state.pending[r_idx]
+                    .get_or_insert_with(|| rank.device.native_sequence(NativeQueue::Compute));
+                let out = g
+                    .entry
+                    .slot
+                    .attach(bindings, out_slot)
+                    .map_err(|e| format!("attach chain entry place {place}: {e}"))?
+                    .queue(seq)
+                    .map_err(|e| format!("queue chain entry place {place}: {e}"))?;
+                let mut res_t = out
+                    .exported(&g.entry.hidden_out)
+                    .ok_or("chain entry graph did not export hidden")?;
+                g.entry.outputs = Some(out);
+
+                if let Some(overlays) = place_cond_slice {
+                    for ov in overlays {
+                        let ov_rows = (ov.row_end - ov.row_start) as u64;
+                        let source = Tensor::from_host(
+                            &rank.charges,
+                            Element::f32(),
+                            &[ov_rows, self.hidden],
+                            ov.f32_bytes,
+                        )
+                        .map_err(|e| {
+                            format!("rank {} chain conditioning staging: {e}", rank.rank)
+                        })?;
+                        let destination = res_t
+                            .slice_leading(ov.row_start as u64, ov.row_end as u64)
+                            .map_err(|e| {
+                                format!("rank {} chain conditioning slice: {e}", rank.rank)
+                            })?;
+                        let overlay_graph = rank.conditioning_overlay_graph(ov_rows)?;
+                        let mut ob = overlay_graph.plan.bindings();
+                        ob.set(&rank.charges, &overlay_graph.source, &source)
+                            .map_err(|e| format!("bind chain cond source: {e}"))?;
+                        ob.set(&rank.charges, &overlay_graph.destination, &destination)
+                            .map_err(|e| format!("bind chain cond dst: {e}"))?;
+                        let mut oslot = overlay_graph
+                            .plan
+                            .new_slot(&rank.charges)
+                            .map_err(|e| format!("chain cond slot: {e}"))?;
+                        let oout = overlay_graph
+                            .plan
+                            .new_outputs(&rank.charges)
+                            .map_err(|e| format!("chain cond outputs: {e}"))?;
+                        let queued_out = oslot
+                            .attach(ob, oout)
+                            .map_err(|e| format!("attach chain cond: {e}"))?
+                            .queue(seq)
+                            .map_err(|e| format!("queue chain cond: {e}"))?;
+                        state.conditioning_staging.push(source);
+                        state.conditioning_outputs.push(queued_out);
+                    }
+                }
+
+                let g = rank.graphs.get_mut(&ck).expect("graphs ensured");
+                if let Some(widen) = &mut g.hc_widen {
+                    let mut wb = widen.bound.bindings();
+                    wb.set(&rank.charges, &widen.hidden_in, &res_t)
+                        .map_err(|e| format!("bind chain hc widen: {e}"))?;
+                    let wos = widen.outputs.take().expect("hc widen outputs");
+                    let wout = widen
+                        .slot
+                        .attach(wb, wos)
+                        .map_err(|e| format!("attach chain hc widen: {e}"))?
+                        .queue(seq)
+                        .map_err(|e| format!("queue chain hc widen: {e}"))?;
+                    res_t = wout
+                        .exported(&widen.streams_out)
+                        .ok_or("chain hc widen did not export streams")?;
+                    state.place_pre[r_idx][place] = widen.initial_pre.clone();
+                    widen.outputs = Some(wout);
+                }
+
+                let chain_charges = &rank
+                    .chain_pass_group
+                    .as_ref()
+                    .expect("chain pass group")
+                    .charges;
+                let owned_res = Tensor::zeros(chain_charges, Element::f32(), res_t.extents())
+                    .map_err(|e| format!("alloc chain residual place {place}: {e}"))?;
+                enqueue_f32_copy_with(
+                    &rank.device,
+                    chain_charges,
+                    rank.f32_copy_kernel.as_ref().expect("f32_copy prepared"),
+                    &res_t,
+                    &owned_res,
+                    seq,
+                )?;
+                state.place_residual_ptrs[r_idx].push(owned_res.device_address());
+                state.place_residuals[r_idx].push(owned_res);
+            }
+
+            // Flush + wait entry before the next place overwrites
+            // `entry.slot`'s token upload buffer (~20 us/place).
+            if place + 1 < plan.num_places {
+                flush_rank_sequences(
+                    &mut state.pending,
+                    &mut state.pending_ngram_indices,
+                    state.completions,
+                    &mut state.queued_ngram_reads,
+                    state.any_unfenced,
+                )?;
+                for comp in state.completions.drain(..) {
+                    comp.wait().map_err(|e| format!("chain entry wait: {e}"))?;
+                }
+                for rank in self.ranks.iter_mut() {
+                    let g = rank.graphs.get_mut(&ck).expect("graphs ensured");
+                    recycle_outputs(&mut g.entry.outputs, &g.entry.plan)?;
+                    if let Some(w) = &mut g.hc_widen {
+                        recycle_outputs(&mut w.outputs, &w.plan)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Phase 5b(A) of `step_streamed_prompt_chain`: Mixer + AllReduce for
+    /// every place `0..K` in chain order.
+    fn run_chain_mixer_layer(
+        &mut self,
+        plan: &ChainStepPlan<'_, '_>,
+        state: &mut ChainStepState<'_>,
+        layer_idx: usize,
+        mixer_needs_ar: bool,
+        mixer_has_pn: bool,
+    ) -> Result<Vec<Vec<Option<Tensor>>>, String> {
+        let p = plan.p;
+        let need_partial_tensor = plan.need_partial_tensor();
+        let mut place_shortcuts: Vec<Vec<Option<Tensor>>> =
+            (0..p).map(|_| vec![None; plan.num_places]).collect();
+
+        for place in 0..plan.num_places {
+            let ck = plan.place_class_key(place);
+            let place_elems = plan.chunk_lens[place] * (self.hidden as usize);
+            let place_use_ce = plan.use_copy_engine_ar && plan.chunk_lens[place] >= 32;
+            let hc_red_ptrs: Vec<u64> = if plan.has_reduced_buf {
+                self.ranks
+                    .iter()
+                    .map(|r| {
+                        r.graphs
+                            .get(&ck)
+                            .expect("graphs ensured")
+                            .hc_reduced_buf
+                            .as_ref()
+                            .expect("hc_reduced_buf")
+                            .device_address()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut attn_joins: Vec<Option<Tensor>> = vec![None; p];
+            let mut step_shortcuts: Vec<Option<Tensor>> = vec![None; p];
+            let mut step_res: Vec<Tensor> = (0..p)
+                .map(|r| state.place_residuals[r][place].clone())
+                .collect();
+            let mut step_res_ptrs: Vec<u64> =
+                (0..p).map(|r| state.place_residual_ptrs[r][place]).collect();
+            let mut step_pre: Vec<Option<Tensor>> =
+                (0..p).map(|r| state.place_pre[r][place].clone()).collect();
+
+            for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
+                let adv_bindings = plan.chain_advance.bindings(place, r_idx);
+                let g = rank.graphs.get_mut(&ck).expect("graphs ensured");
+                let mixer = &mut g.layers[layer_idx].mixer;
+                queue_rank_mixer_layer(
+                    r_idx,
+                    &rank.device,
+                    &rank.charges,
+                    mixer,
+                    plan.place_controls[r_idx][place].refs(),
+                    layer_idx,
+                    &adv_bindings,
+                    &mut state.pending[r_idx],
+                    &mut step_res[r_idx],
+                    &mut step_res_ptrs[r_idx],
+                    &mut step_pre[r_idx],
+                    &mut attn_joins[r_idx],
+                    &mut step_shortcuts[r_idx],
+                    &mut state.partial_ptrs[r_idx],
+                    &mut state.partial_tensors[r_idx],
+                    need_partial_tensor,
+                )?;
+            }
+
+            if mixer_needs_ar {
+                flush_rank_sequences(
+                    &mut state.pending,
+                    &mut state.pending_ngram_indices,
+                    state.completions,
+                    &mut state.queued_ngram_reads,
+                    state.any_unfenced,
+                )?;
+                self.finish_sublayer_all_reduce(
+                    ck,
+                    layer_idx,
+                    place_elems,
+                    true,
+                    plan.is_hc,
+                    mixer_has_pn,
+                    plan.streams,
+                    place_use_ce,
+                    state.copy_engine_used,
+                    &state.partial_ptrs,
+                    &mut state.partial_tensors,
+                    &attn_joins,
+                    None,
+                    &hc_red_ptrs,
+                    &mut state.pending,
+                    &mut step_res,
+                    &mut step_res_ptrs,
+                    state.completions,
+                )?;
+            }
+
+            // If `step_res[r]` moved out of `place_residuals[r][place]`
+            // (non-sharded mixer, HC join, or PostNorm), copy it back
+            // into the owned `place_residuals[r][place]` buffer so later
+            // places never overwrite it via shared `output_arenas`.
+            for (r_idx, rank) in self.ranks.iter().enumerate() {
+                if step_res_ptrs[r_idx] != state.place_residual_ptrs[r_idx][place] {
+                    let chain_charges = &rank
+                        .chain_pass_group
+                        .as_ref()
+                        .expect("chain pass group")
+                        .charges;
+                    let seq = state.pending[r_idx].get_or_insert_with(|| {
+                        rank.device.native_sequence(NativeQueue::Compute)
+                    });
+                    enqueue_f32_copy_with(
+                        &rank.device,
+                        chain_charges,
+                        rank.f32_copy_kernel.as_ref().expect("f32_copy prepared"),
+                        &step_res[r_idx],
+                        &state.place_residuals[r_idx][place],
+                        seq,
+                    )?;
+                }
+                if let Some(pre_val) = step_pre[r_idx].take() {
+                    if state.place_pre[r_idx][place]
+                        .as_ref()
+                        .is_none_or(|p0| p0.device_address() != pre_val.device_address())
+                    {
+                        let chain_charges = &rank
+                            .chain_pass_group
+                            .as_ref()
+                            .expect("chain pass group")
+                            .charges;
+                        let owned_pre =
+                            Tensor::zeros(chain_charges, Element::f32(), pre_val.extents())
+                                .map_err(|e| format!("alloc chain pre: {e}"))?;
+                        let seq = state.pending[r_idx].get_or_insert_with(|| {
+                            rank.device.native_sequence(NativeQueue::Compute)
+                        });
+                        enqueue_f32_copy_with(
+                            &rank.device,
+                            chain_charges,
+                            rank.f32_copy_kernel.as_ref().expect("f32_copy prepared"),
+                            &pre_val,
+                            &owned_pre,
+                            seq,
+                        )?;
+                        state.place_pre[r_idx][place] = Some(owned_pre);
+                    }
+                }
+                if let Some(sc_val) = step_shortcuts[r_idx].take() {
+                    let chain_charges = &rank
+                        .chain_pass_group
+                        .as_ref()
+                        .expect("chain pass group")
+                        .charges;
+                    let owned_sc = Tensor::zeros(chain_charges, Element::f32(), sc_val.extents())
+                        .map_err(|e| format!("alloc chain shortcut: {e}"))?;
+                    let seq = state.pending[r_idx].get_or_insert_with(|| {
+                        rank.device.native_sequence(NativeQueue::Compute)
+                    });
+                    enqueue_f32_copy_with(
+                        &rank.device,
+                        chain_charges,
+                        rank.f32_copy_kernel.as_ref().expect("f32_copy prepared"),
+                        &sc_val,
+                        &owned_sc,
+                        seq,
+                    )?;
+                    place_shortcuts[r_idx][place] = Some(owned_sc);
+                }
+            }
+
+            // Release per-place exports and recycle `mixer` / `hc_join` / `post_norm`
+            // outputs on `ck` so the next place sharing `full_class_key` can attach
+            // in FIFO compute-stream order.
+            drop(step_res);
+            drop(step_pre);
+            drop(attn_joins);
+            drop(step_shortcuts);
+            for pt in &mut state.partial_tensors {
+                *pt = None;
+            }
+            for rank in self.ranks.iter_mut() {
+                let g = rank.graphs.get_mut(&ck).expect("graphs ensured");
+                g.layers[layer_idx].mixer.recycle()?;
+            }
+        }
+        Ok(place_shortcuts)
+    }
+
+    /// Phase 5b(B)(i) of `step_streamed_prompt_chain`: queue `Split::Front`
+    /// for all `K` places on all `P` ranks and expose through `steps[K-1]`.
+    fn run_chain_grouped_ffn_front(
+        &mut self,
+        plan: &ChainStepPlan<'_, '_>,
+        state: &mut ChainStepState<'_>,
+        layer_idx: usize,
+        place_shortcuts: &[Vec<Option<Tensor>>],
+    ) -> Result<ChainGroupedFrontResult, String> {
+        let p = plan.p;
+        let mut rank_filled = Vec::with_capacity(p);
+        let mut rank_windows = Vec::with_capacity(p);
+        let mut rank_layer_idx = Vec::with_capacity(p);
+        let mut front_shared_inputs: Vec<Vec<Option<Tensor>>> =
+            (0..p).map(|_| vec![None; plan.num_places]).collect();
+        let mut ffn_joins: Vec<Vec<Option<Tensor>>> =
+            (0..p).map(|_| vec![None; plan.num_places]).collect();
+
+        for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
+            let bank = rank.bank.as_ref().expect("streamed rank bank");
+            let serving = plan.bank_servings[r_idx].as_ref().expect("bank serving");
+            let steps_r = plan.bank_steps[r_idx].as_ref().expect("bank steps");
+            let chain_group = rank.chain_pass_group.as_mut().expect("chain pass group");
+            let chain_front_class_key = chain_group.front_class_key;
+            let chain_front_graph_id = chain_group.front_graph_id;
+            let chain_layer = chain_group.layers[layer_idx]
+                .as_mut()
+                .expect("chain grouped layer");
+            let grouped_layer_idx = chain_layer.layer_index;
+            let filled = !serving.layer_whole(grouped_layer_idx);
+            let windows = if filled { bank.plan().windows() } else { 1 };
+            rank_filled.push(filled);
+            rank_windows.push(windows);
+            rank_layer_idx.push(grouped_layer_idx);
+
+            for place in 0..plan.num_places {
+                let ck = plan.place_class_key(place);
+                let place_rows = plan.chunk_lens[place] as u64;
+                let row_start = (place as u64) * (plan.chunk_rows as u64);
+                let row_end = row_start + place_rows;
+                let is_full_place = plan.chunk_lens[place] == plan.chunk_rows;
+                let step_seq = steps_r[place].sequence();
+
+                let g = rank.graphs.get_mut(&ck).expect("graphs ensured");
+                let ShardedFfnGraph::GroupedStreamed(grouped) =
+                    g.layers[layer_idx].ffn.as_mut().expect("grouped ffn")
+                else {
+                    return Err(format!(
+                        "rank {r_idx} layer {layer_idx}: expected GroupedStreamed"
+                    ));
+                };
+                let mut bindings = grouped.front.bound.bindings();
+                bindings
+                    .set(
+                        &rank.charges,
+                        &grouped.front_hidden_in,
+                        &state.place_residuals[r_idx][place],
+                    )
+                    .map_err(|e| format!("bind chain front hidden: {e}"))?;
+                if let (Some(p_port), Some(p_val)) = (
+                    &grouped.front_pre_in,
+                    state.place_pre[r_idx][place].as_ref(),
+                ) {
+                    bindings
+                        .set(&rank.charges, p_port, p_val)
+                        .map_err(|e| format!("bind chain front pre: {e}"))?;
+                }
+                if let (Some(s_port), Some(s_val)) = (
+                    &grouped.front_shortcut_in,
+                    place_shortcuts[r_idx][place].as_ref(),
+                ) {
+                    bindings
+                        .set(&rank.charges, s_port, s_val)
+                        .map_err(|e| format!("bind chain front shortcut: {e}"))?;
+                }
+                for (port, buf) in grouped
+                    .front_crossing
+                    .iter()
+                    .zip(chain_layer.split_view.crossing.iter())
+                {
+                    let sliced = buf
+                        .slice_leading(row_start, row_end)
+                        .map_err(|e| format!("slice chain front crossing: {e}"))?;
+                    bindings
+                        .set(&rank.charges, port, &sliced)
+                        .map_err(|e| format!("bind chain front crossing: {e}"))?;
+                }
+                let (slot_ref, out_slot_ref) = if is_full_place {
+                    debug_assert_eq!(
+                        chain_front_class_key, ck,
+                        "chain front_slots class_key mismatch"
+                    );
+                    debug_assert_eq!(
+                        chain_front_graph_id, g.instance_id,
+                        "chain front_slots graph instance mismatch"
+                    );
+                    (
+                        &mut chain_layer.front_slots[place],
+                        &mut chain_layer.front_outputs[place],
+                    )
+                } else {
+                    (&mut grouped.front.slot, &mut grouped.front.outputs)
+                };
+                grouped.front.bank_ports.bind_step(
+                    &rank.charges,
+                    bank,
+                    slot_ref,
+                    &mut bindings,
+                    step_seq,
+                    place_rows,
+                    None,
+                    place,
+                    None,
+                )?;
+                let out_slot = out_slot_ref
+                    .take()
+                    .expect("chain front outputs available");
+                let seq = state.pending[r_idx].get_or_insert_with(|| {
+                    rank.device.native_sequence(NativeQueue::Compute)
+                });
+                let out = slot_ref
+                    .attach(bindings, out_slot)
+                    .map_err(|e| format!("attach chain front {layer_idx} p{place}: {e}"))?
+                    .queue(seq)
+                    .map_err(|e| format!("queue chain front {layer_idx} p{place}: {e}"))?;
+                grouped
+                    .front
+                    .bank_ports
+                    .register_parks(bank, step_seq, None, &out)?;
+                if let Some(shared_in) = &grouped.shared_input_out {
+                    front_shared_inputs[r_idx][place] = out.exported(shared_in);
+                }
+                if let Some(j_out) = &grouped.join_out {
+                    ffn_joins[r_idx][place] = out.exported(j_out);
+                }
+                if let Some(p_out) = &grouped.pre_out {
+                    if let Some(p_t) = out.exported(p_out) {
+                        let owned_pre = Tensor::zeros(
+                            &chain_group.charges,
+                            Element::f32(),
+                            p_t.extents(),
+                        )
+                        .map_err(|e| format!("alloc chain front pre: {e}"))?;
+                        enqueue_f32_copy_with(
+                            &rank.device,
+                            &chain_group.charges,
+                            rank.f32_copy_kernel.as_ref().expect("f32_copy prepared"),
+                            &p_t,
+                            &owned_pre,
+                            seq,
+                        )?;
+                        state.place_pre[r_idx][place] = Some(owned_pre);
+                    }
+                }
+                *out_slot_ref = Some(out);
+            }
+        }
+
+        // Flush ALL ranks' `Front` sequences and expose through `steps[K-1]`.
+        if rank_filled.iter().any(|&f| f) {
+            let mut rank_ngrams: Vec<Vec<usize>> = state
+                .pending_ngram_indices
+                .iter_mut()
+                .map(std::mem::take)
+                .collect();
+            submit_and_wait_grouped_fronts(
+                p,
+                state.completions,
+                state.any_unfenced,
+                |r_idx| {
+                    let Some(seq) = state.pending[r_idx].take() else {
+                        return Ok(None);
+                    };
+                    if seq.is_empty() {
+                        return Ok(None);
+                    }
+                    let comp = seq
+                        .submit()
+                        .map_err(|e| (classify_launch_error(&e), e.to_string()))?;
+                    let has_issue_failure = comp.has_issue_failure();
+                    let bank = self.ranks[r_idx].bank.as_ref().expect("streamed bank");
+                    let last_seq = plan.bank_steps[r_idx]
+                        .as_ref()
+                        .expect("bank steps")
+                        .last()
+                        .expect("non-empty")
+                        .sequence();
+                    let needs_visibility = rank_filled[r_idx]
+                        && bank.tier_copy_dma()
+                        && bank.parks().kept()
+                        && bank.parks().prefill_front_visible(rank_layer_idx[r_idx]) < last_seq;
+                    Ok(Some((comp, has_issue_failure, needs_visibility)))
+                },
+                |comp| {
+                    comp.wait()
+                        .map_err(|e| (classify_launch_error(&e), e.to_string()))
+                },
+                |event| match event {
+                    GroupedFrontEvent::Issued(r_idx) => {
+                        state.queued_ngram_reads.mark_issued(&rank_ngrams[r_idx]);
+                    }
+                    GroupedFrontEvent::Uncertain(r_idx) => {
+                        let ngrams = std::mem::take(&mut rank_ngrams[r_idx]);
+                        state.queued_ngram_reads.mark_uncertain(&ngrams);
+                    }
+                    GroupedFrontEvent::Visible(r_idx) => {
+                        let bank = self.ranks[r_idx].bank.as_ref().expect("streamed bank");
+                        let last_seq = plan.bank_steps[r_idx]
+                            .as_ref()
+                            .expect("bank steps")
+                            .last()
+                            .expect("non-empty")
+                            .sequence();
+                        bank.parks()
+                            .mark_prefill_front_visible(rank_layer_idx[r_idx], last_seq);
+                    }
+                },
+            )?;
+        }
+
+        Ok(ChainGroupedFrontResult {
+            rank_filled,
+            rank_windows,
+            front_shared_inputs,
+            ffn_joins,
+        })
+    }
+
+    /// Phase 5b(B)(ii) of `step_streamed_prompt_chain`: concurrent per-rank
+    /// merged `Fill`/DMA + `OnceStage::Pass` across each rank's merge sets.
+    fn run_chain_grouped_ffn_pass(
+        &mut self,
+        plan: &ChainStepPlan<'_, '_>,
+        state: &mut ChainStepState<'_>,
+        layer_idx: usize,
+        front: &ChainGroupedFrontResult,
+    ) -> Result<Vec<Vec<Option<Tensor>>>, String> {
+        struct ChainRankPassWork<'a> {
+            r_idx: usize,
+            layer_idx: usize,
+            chunk_rows: u64,
+            pass_places: usize,
+            chunk_lens: &'a [usize],
+            device: &'a Device,
+            charges: &'a Charges,
+            copy_kernel: &'a seismic::NativeKernel<feature_copy::Entry>,
+            bank: &'a Arc<crate::experts::ExpertBank>,
+            step_seqs: Vec<u64>,
+            group_reads_record: Option<usize>,
+            merged: usize,
+            filled: bool,
+            windows: u64,
+            chain_charges: &'a Charges,
+            chain_layer: &'a mut ShardedChainLayerPass,
+            fill_stage: &'a mut ShardedGroupedStage,
+            place_residuals: &'a [Tensor],
+            front_shared_inputs: &'a [Option<Tensor>],
+            pending: Option<NativeGraphSequence>,
+            completions: Vec<NativeGraphCompletion>,
+            accepted_dma_pass_fences: Vec<seismic::TransferSync>,
+            any_unfenced: bool,
+            saved_partials: Vec<Option<Tensor>>,
+        }
+
+        fn run_chain_rank_pass(w: &mut ChainRankPassWork<'_>) -> Result<(), String> {
+            let r_idx = w.r_idx;
+            let layer_idx = w.layer_idx;
+            let num_places = w.chunk_lens.len();
+            let chunk_rows = w.chunk_rows;
+            let chain_rows = chunk_rows * (w.chain_layer.front_slots.len() as u64);
+            let pass_places = w.pass_places;
+            let pass_rows = chunk_rows * (pass_places as u64);
+            let tier_copy_dma = w.bank.tier_copy_dma();
+            let grouped_layer_idx = w.chain_layer.layer_index;
+            let group_first_seq = w.step_seqs[0];
+            let early = w.device.backend() == seismic::BackendName::Cuda
+                && w.device.has_side_queue();
+            let sets: Vec<std::ops::Range<usize>> =
+                crate::programs::native_target_graph::Passes::with_launches(pass_places)
+                    .sets(num_places, w.merged)
+                    .collect();
+            let shared_set_generation = w.windows == 1;
+
+            for set in sets {
+                let is_last_set = set.end == num_places;
+                let closes_generation = !shared_set_generation || is_last_set;
+                let set_first_row = (set.start as u64) * chunk_rows;
+                let set_last_end =
+                    ((set.end - 1) as u64) * chunk_rows + (w.chunk_lens[set.end - 1] as u64);
+                let actual_set_rows = set_last_end - set_first_row;
+                let view_start = set_first_row.min(chain_rows.saturating_sub(pass_rows));
+                let local_first = set_first_row - view_start;
+
+                for window in 0..w.windows {
+                    if w.filled && !tier_copy_dma {
+                        let set_len = set.end - set.start;
+                        for (idx_in_set, place) in set.clone().enumerate() {
+                            let step_seq = w.step_seqs[place];
+                            let place_rows = w.chunk_lens[place] as u64;
+                            w.bank.fill_followed(
+                                step_seq,
+                                grouped_layer_idx,
+                                window,
+                                !early && idx_in_set + 1 < set_len,
+                            );
+                            let mut bindings = w.fill_stage.bound.bindings();
+                            w.fill_stage.bank_ports.bind_step(
+                                w.charges,
+                                w.bank,
+                                &mut w.fill_stage.slot,
+                                &mut bindings,
+                                step_seq,
+                                place_rows,
+                                Some(window),
+                                place,
+                                None,
+                            )?;
+                            let fill_outputs =
+                                w.fill_stage.outputs.take().ok_or_else(|| {
+                                    format!(
+                                        "rank {r_idx} layer {layer_idx} chain fill outputs missing"
+                                    )
+                                })?;
+                            let ready = w
+                                .fill_stage
+                                .slot
+                                .attach(bindings, fill_outputs)
+                                .map_err(|e| format!("attach chain fill {layer_idx}: {e}"))?;
+                            if early {
+                                if let Some(prev_seq) = w.pending.take() {
+                                    if !prev_seq.is_empty() {
+                                        match prev_seq.submit() {
+                                            Ok(comp) if comp.has_issue_failure() => {
+                                                if let Err(e) = comp.wait() {
+                                                    if matches!(
+                                                        classify_launch_error(&e),
+                                                        FailedRankDisposition::Uncertain
+                                                    ) {
+                                                        w.any_unfenced = true;
+                                                    }
+                                                    return Err(format!(
+                                                        "chain pre-fill flush issue: {e}"
+                                                    ));
+                                                }
+                                                return Err(
+                                                    "chain pre-fill flush issue failure".into(),
+                                                );
+                                            }
+                                            Ok(comp) => w.completions.push(comp),
+                                            Err(e) => {
+                                                if matches!(
+                                                    classify_launch_error(&e),
+                                                    FailedRankDisposition::Uncertain
+                                                ) {
+                                                    w.any_unfenced = true;
+                                                }
+                                                return Err(format!(
+                                                    "submit chain pre-fill flush: {e}"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                let mut fill_seq = w.device.native_sequence(NativeQueue::Fill);
+                                let out = ready
+                                    .queue(&mut fill_seq)
+                                    .map_err(|e| format!("queue chain fill {layer_idx}: {e}"))?;
+                                w.fill_stage.bank_ports.register_parks(
+                                    w.bank,
+                                    step_seq,
+                                    Some(window),
+                                    &out,
+                                )?;
+                                w.fill_stage.outputs = Some(out);
+                                match fill_seq.submit() {
+                                    Ok(comp) if comp.has_issue_failure() => {
+                                        if let Err(e) = comp.wait() {
+                                            if matches!(
+                                                classify_launch_error(&e),
+                                                FailedRankDisposition::Uncertain
+                                            ) {
+                                                w.any_unfenced = true;
+                                            }
+                                            return Err(format!("chain fill issue: {e}"));
+                                        }
+                                        return Err("chain fill issue failure".into());
+                                    }
+                                    Ok(comp) => w.completions.push(comp),
+                                    Err(e) => {
+                                        if matches!(
+                                            classify_launch_error(&e),
+                                            FailedRankDisposition::Uncertain
+                                        ) {
+                                            w.any_unfenced = true;
+                                        }
+                                        return Err(format!(
+                                            "submit chain fill {layer_idx}: {e}"
+                                        ));
+                                    }
+                                }
+                            } else {
+                                let seq = w.pending.get_or_insert_with(|| {
+                                    w.device.native_sequence(NativeQueue::Compute)
+                                });
+                                let out = ready
+                                    .queue(seq)
+                                    .map_err(|e| format!("queue chain fill {layer_idx}: {e}"))?;
+                                w.fill_stage.bank_ports.register_parks(
+                                    w.bank,
+                                    step_seq,
+                                    Some(window),
+                                    &out,
+                                )?;
+                                w.fill_stage.outputs = Some(out);
+                            }
+                            recycle_outputs(&mut w.fill_stage.outputs, &w.fill_stage.plan)?;
+                        }
+                    }
+
+                    let mut tracked_pass: Option<ShardedTrackedPrefillPass> = None;
+                    if w.filled && tier_copy_dma {
+                        for place in set.clone() {
+                            let ready = w
+                                .bank
+                                .transport()
+                                .take_prefill_sync(
+                                    grouped_layer_idx,
+                                    w.step_seqs[place],
+                                    window,
+                                )
+                                .map_err(|e| {
+                                    format!(
+                                        "rank {r_idx} layer {layer_idx} place {place} window {window} take_prefill_sync: {e}"
+                                    )
+                                })?;
+                            if tracked_pass.is_none() {
+                                tracked_pass = Some(ShardedTrackedPrefillPass::new(
+                                    Arc::clone(w.bank),
+                                    crate::experts::transport::PassKey {
+                                        generation: ready.generation,
+                                        group: group_first_seq,
+                                        layer: grouped_layer_idx,
+                                        set_start: if shared_set_generation {
+                                            0
+                                        } else {
+                                            set.start
+                                        },
+                                        window,
+                                    },
+                                    closes_generation,
+                                ));
+                            }
+                            let seq = w.pending.get_or_insert_with(|| {
+                                w.device.native_sequence(NativeQueue::Compute)
+                            });
+                            for sync in ready.syncs {
+                                seq.follow_transfer(sync)
+                                    .map_err(|e| format!("chain pass follow_transfer: {e}"))?;
+                            }
+                        }
+                    }
+
+                    let split_view = &w.chain_layer.split_view;
+                    let mut bindings = w.chain_layer.pass.bound.bindings();
+                    for (port, buf) in w
+                        .chain_layer
+                        .pass_ports
+                        .crossing
+                        .iter()
+                        .zip(split_view.crossing.pass().iter())
+                    {
+                        let sliced = buf
+                            .slice_leading(view_start, view_start + pass_rows)
+                            .map_err(|e| format!("slice chain pass crossing: {e}"))?;
+                        bindings
+                            .set(w.chain_charges, port, &sliced)
+                            .map_err(|e| format!("bind chain pass crossing: {e}"))?;
+                    }
+                    bindings
+                        .set(
+                            w.chain_charges,
+                            &w.chain_layer.pass_ports.experts,
+                            &split_view.merged.experts,
+                        )
+                        .map_err(|e| format!("bind chain pass experts: {e}"))?;
+                    let inv_sliced = split_view
+                        .merged
+                        .inverse
+                        .slice_leading(view_start, view_start + pass_rows)
+                        .map_err(|e| format!("slice chain pass inverse: {e}"))?;
+                    bindings
+                        .set(
+                            w.chain_charges,
+                            &w.chain_layer.pass_ports.inverse,
+                            &inv_sliced,
+                        )
+                        .map_err(|e| format!("bind chain pass inverse: {e}"))?;
+                    let rows_t = split_view
+                        .merged
+                        .table
+                        .slice_leading(actual_set_rows, actual_set_rows + 1)
+                        .map_err(|e| format!("slice chain pass rows: {e}"))?;
+                    let first_t = split_view
+                        .merged
+                        .table
+                        .slice_leading(local_first, local_first + 1)
+                        .map_err(|e| format!("slice chain pass first: {e}"))?;
+                    bindings
+                        .set(w.chain_charges, &w.chain_layer.pass_ports.rows, &rows_t)
+                        .map_err(|e| format!("bind chain pass rows: {e}"))?;
+                    bindings
+                        .set(w.chain_charges, &w.chain_layer.pass_ports.first, &first_t)
+                        .map_err(|e| format!("bind chain pass first: {e}"))?;
+                    let reads_at = w
+                        .group_reads_record
+                        .map(|rec| w.bank.group_reads_at(rec, set.start));
+                    w.chain_layer.pass.bank_ports.bind_step(
+                        w.chain_charges,
+                        w.bank,
+                        &mut w.chain_layer.pass.slot,
+                        &mut bindings,
+                        w.step_seqs[set.start],
+                        actual_set_rows,
+                        Some(window),
+                        set.start,
+                        reads_at,
+                    )?;
+                    let pass_outputs = w.chain_layer.pass.outputs.take().ok_or_else(|| {
+                        format!("rank {r_idx} layer {layer_idx} chain pass outputs missing")
+                    })?;
+                    let seq = w.pending.get_or_insert_with(|| {
+                        w.device.native_sequence(NativeQueue::Compute)
+                    });
+                    let out = w
+                        .chain_layer
+                        .pass
+                        .slot
+                        .attach(bindings, pass_outputs)
+                        .map_err(|e| format!("attach chain pass {layer_idx}: {e}"))?
+                        .queue(seq)
+                        .map_err(|e| format!("queue chain pass {layer_idx}: {e}"))?;
+                    w.chain_layer.pass.bank_ports.register_parks(
+                        w.bank,
+                        w.step_seqs[set.start],
+                        Some(window),
+                        &out,
+                    )?;
+                    w.chain_layer.pass.outputs = Some(out);
+                    recycle_outputs(&mut w.chain_layer.pass.outputs, &w.chain_layer.pass.plan)?;
+
+                    if let Some(mut tracked) = tracked_pass {
+                        let pass_seq = w
+                            .pending
+                            .take()
+                            .expect("pass sequence present after queueing Pass");
+                        let outcome = pass_seq
+                            .submit_signaled()
+                            .map(|(comp, fence)| {
+                                let issue_fail = comp.has_issue_failure();
+                                (comp, fence, issue_fail)
+                            })
+                            .map_err(|e| (classify_launch_error(&e), e.to_string()));
+                        finalize_tracked_dma_pass_submit(
+                            layer_idx,
+                            outcome,
+                            &mut w.accepted_dma_pass_fences,
+                            &mut w.any_unfenced,
+                            |action| match action {
+                                GroupedPassAction::Accept(comp) => {
+                                    tracked.submitted = true;
+                                    if tracked.closes_generation {
+                                        tracked.bank.track_pass_completion(tracked.key, comp);
+                                    } else {
+                                        tracked.bank.register_pass_reader(tracked.key, comp);
+                                    }
+                                    tracked.finalized = true;
+                                }
+                                GroupedPassAction::CloseEmpty => tracked.close_empty(),
+                                GroupedPassAction::Quarantine => tracked.quarantine(),
+                            },
+                            |comp| {
+                                comp.wait()
+                                    .map_err(|e| (classify_launch_error(&e), e.to_string()))
+                            },
+                        )?;
+                    }
+                }
+
+                // If another pass set follows on this rank, materialize
+                // `Combine` for places in `set` into temporary `saved_partials`
+                // before the next set overwrites `merged.experts`.
+                if !is_last_set {
+                    for place in set {
+                        let place_rows = w.chunk_lens[place] as u64;
+                        let row_start = (place as u64) * chunk_rows;
+                        let row_end = row_start + place_rows;
+                        let split_view = &w.chain_layer.split_view;
+                        let (combine, hidden_in, back_ports, combine_out) =
+                            if place_rows == chunk_rows {
+                                (
+                                    &mut w.chain_layer.combine,
+                                    w.chain_layer.combine_hidden_in.as_ref(),
+                                    &w.chain_layer.combine_back_ports,
+                                    &w.chain_layer.combine_output,
+                                )
+                            } else {
+                                let tc = w
+                                    .chain_layer
+                                    .tail_combine
+                                    .as_mut()
+                                    .expect("tail combine ensured");
+                                (
+                                    &mut tc.combine,
+                                    tc.combine_hidden_in.as_ref(),
+                                    &tc.combine_back_ports,
+                                    &tc.combine_output,
+                                )
+                            };
+                        let mut bindings = combine.bound.bindings();
+                        if let Some(h_port) = hidden_in {
+                            let shared_in = resolve_grouped_combine_hidden(
+                                w.front_shared_inputs[place].as_ref(),
+                                &w.place_residuals[place],
+                            );
+                            bindings
+                                .set(w.chain_charges, h_port, shared_in)
+                                .map_err(|e| format!("bind chain combine hidden: {e}"))?;
+                        }
+                        for (port, buf) in back_ports
+                            .crossing
+                            .iter()
+                            .zip(split_view.crossing.back().iter())
+                        {
+                            let sliced = buf
+                                .slice_leading(row_start, row_end)
+                                .map_err(|e| format!("slice chain combine crossing: {e}"))?;
+                            bindings
+                                .set(w.chain_charges, port, &sliced)
+                                .map_err(|e| format!("bind chain combine crossing: {e}"))?;
+                        }
+                        bindings
+                            .set(
+                                w.chain_charges,
+                                &back_ports.experts,
+                                &split_view.merged.experts,
+                            )
+                            .map_err(|e| format!("bind chain combine experts: {e}"))?;
+                        let inv_sliced = split_view
+                            .merged
+                            .inverse
+                            .slice_leading(row_start, row_end)
+                            .map_err(|e| format!("slice chain combine inverse: {e}"))?;
+                        bindings
+                            .set(w.chain_charges, &back_ports.inverse, &inv_sliced)
+                            .map_err(|e| format!("bind chain combine inverse: {e}"))?;
+                        combine.bank_ports.bind_step(
+                            w.chain_charges,
+                            w.bank,
+                            &mut combine.slot,
+                            &mut bindings,
+                            w.step_seqs[place],
+                            place_rows,
+                            None,
+                            place,
+                            None,
+                        )?;
+                        let out_slot = combine.outputs.take().expect("chain combine outputs");
+                        let seq = w.pending.get_or_insert_with(|| {
+                            w.device.native_sequence(NativeQueue::Compute)
+                        });
+                        let out = combine
+                            .slot
+                            .attach(bindings, out_slot)
+                            .map_err(|e| format!("attach chain combine {layer_idx}: {e}"))?
+                            .queue(seq)
+                            .map_err(|e| format!("queue chain combine {layer_idx}: {e}"))?;
+                        combine
+                            .bank_ports
+                            .register_parks(w.bank, w.step_seqs[place], None, &out)?;
+                        let out_t = out
+                            .exported(combine_out)
+                            .ok_or("chain combine did not export output")?;
+                        let saved =
+                            Tensor::zeros(w.chain_charges, Element::f32(), out_t.extents())
+                                .map_err(|e| format!("alloc chain saved partial: {e}"))?;
+                        enqueue_f32_copy_with(
+                            w.device,
+                            w.chain_charges,
+                            w.copy_kernel,
+                            &out_t,
+                            &saved,
+                            seq,
+                        )?;
+                        drop(out_t);
+                        combine.outputs = Some(out);
+                        recycle_outputs(&mut combine.outputs, &combine.plan)?;
+                        w.saved_partials[place] = Some(saved);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        let p = plan.p;
+        let run_concurrently = p > 1 && front.rank_filled.iter().any(|&f| f);
+        let mut works: Vec<ChainRankPassWork<'_>> = Vec::with_capacity(p);
+        for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
+            let bank = rank.bank.as_ref().expect("streamed rank bank");
+            let step_seqs: Vec<u64> = plan.bank_steps[r_idx]
+                .as_ref()
+                .expect("bank steps")
+                .iter()
+                .map(|s| s.sequence())
+                .collect();
+            let chain_group = rank.chain_pass_group.as_mut().expect("chain pass group");
+            let chain_pass_places = chain_group.pass_places;
+            let chain_charges: &Charges = &chain_group.charges;
+            let chain_layer = chain_group.layers[layer_idx]
+                .as_mut()
+                .expect("chain grouped layer");
+            let g = rank
+                .graphs
+                .get_mut(&plan.full_class_key)
+                .expect("graphs ensured");
+            let ShardedFfnGraph::GroupedStreamed(grouped) =
+                g.layers[layer_idx].ffn.as_mut().expect("grouped ffn")
+            else {
+                unreachable!();
+            };
+            works.push(ChainRankPassWork {
+                r_idx,
+                layer_idx,
+                chunk_rows: plan.chunk_rows as u64,
+                pass_places: chain_pass_places,
+                chunk_lens: plan.chunk_lens,
+                device: &rank.device,
+                charges: &rank.charges,
+                copy_kernel: rank.f32_copy_kernel.as_ref().expect("f32_copy prepared"),
+                bank,
+                step_seqs,
+                group_reads_record: plan.bank_group_reads[r_idx],
+                merged: plan.bank_merges[r_idx][layer_idx],
+                filled: front.rank_filled[r_idx],
+                windows: front.rank_windows[r_idx],
+                chain_charges,
+                chain_layer,
+                fill_stage: &mut grouped.fill,
+                place_residuals: &state.place_residuals[r_idx],
+                front_shared_inputs: &front.front_shared_inputs[r_idx],
+                pending: state.pending[r_idx].take(),
+                completions: Vec::new(),
+                accepted_dma_pass_fences: Vec::new(),
+                any_unfenced: false,
+                saved_partials: vec![None; plan.num_places],
+            });
+        }
+
+        let pass_results: Vec<Result<(), String>> = if run_concurrently {
+            let (first, rest) = works.split_first_mut().expect("p > 1");
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(rest.len());
+                for w in rest.iter_mut() {
+                    let r_idx = w.r_idx;
+                    let spawned = seismic_threads::spawn_scoped(
+                        scope,
+                        format!("mesh-chain-pass-r{r_idx}"),
+                        move || run_chain_rank_pass(w),
+                    );
+                    handles.push((r_idx, spawned));
+                }
+                let mut res = Vec::with_capacity(p);
+                res.push(run_chain_rank_pass(first));
+                for (r_idx, spawned) in handles {
+                    match spawned {
+                        Ok(h) => res.push(h.join().unwrap_or_else(|_| {
+                            Err("chain grouped pass worker panicked".to_string())
+                        })),
+                        Err(e) => res.push(Err(format!(
+                            "spawn chain grouped pass rank {r_idx}: {e}"
+                        ))),
+                    }
+                }
+                res
+            })
+        } else {
+            works.iter_mut().map(run_chain_rank_pass).collect()
+        };
+
+        let mut saved_partials_all: Vec<Vec<Option<Tensor>>> = Vec::with_capacity(p);
+        for w in works {
+            let r_idx = w.r_idx;
+            state.pending[r_idx] = w.pending;
+            state.completions.extend(w.completions);
+            state
+                .accepted_dma_pass_fences
+                .extend(w.accepted_dma_pass_fences);
+            *state.any_unfenced |= w.any_unfenced;
+            saved_partials_all.push(w.saved_partials);
+        }
+        for res in pass_results {
+            res?;
+        }
+        Ok(saved_partials_all)
+    }
+
+    /// Phase 5b(B)(iii) of `step_streamed_prompt_chain`: per-place
+    /// `Split::Combine` + AllReduce -> updates `place_residuals[r][place]` and
+    /// recycles layer-scoped `front_outputs`.
+    fn run_chain_grouped_ffn_combine(
+        &mut self,
+        plan: &ChainStepPlan<'_, '_>,
+        state: &mut ChainStepState<'_>,
+        ffn: ChainLayerFfnSpec,
+        mut front: ChainGroupedFrontResult,
+        saved_partials_all: Vec<Vec<Option<Tensor>>>,
+    ) -> Result<(), String> {
+        let p = plan.p;
+        let layer_idx = ffn.layer_idx;
+        let is_sharded = ffn.is_sharded;
+        let need_partial_tensor = plan.need_partial_tensor();
+
+        for place in 0..plan.num_places {
+            let ck = plan.place_class_key(place);
+            let place_rows = plan.chunk_lens[place] as u64;
+            let place_elems = plan.chunk_lens[place] * (self.hidden as usize);
+            let place_use_ce = plan.use_copy_engine_ar && plan.chunk_lens[place] >= 32;
+            let row_start = (place as u64) * (plan.chunk_rows as u64);
+            let row_end = row_start + place_rows;
+            let hc_red_ptrs: Vec<u64> = if plan.has_reduced_buf {
+                self.ranks
+                    .iter()
+                    .map(|r| {
+                        r.graphs
+                            .get(&ck)
+                            .expect("graphs ensured")
+                            .hc_reduced_buf
+                            .as_ref()
+                            .expect("hc_reduced_buf")
+                            .device_address()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let step_joins: Vec<Option<Tensor>> = (0..p)
+                .map(|r| front.ffn_joins[r][place].take())
+                .collect();
+            let mut step_res: Vec<Tensor> = (0..p)
+                .map(|r| state.place_residuals[r][place].clone())
+                .collect();
+            let mut step_res_ptrs: Vec<u64> =
+                (0..p).map(|r| state.place_residual_ptrs[r][place]).collect();
+
+            for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
+                if let Some(saved_t) = saved_partials_all[r_idx][place].as_ref() {
+                    if is_sharded {
+                        state.partial_ptrs[r_idx] = saved_t.device_address();
+                        if need_partial_tensor {
+                            state.partial_tensors[r_idx] = Some(saved_t.clone());
+                        }
+                    } else {
+                        let chain_charges = &rank
+                            .chain_pass_group
+                            .as_ref()
+                            .expect("chain pass group")
+                            .charges;
+                        let seq = state.pending[r_idx].get_or_insert_with(|| {
+                            rank.device.native_sequence(NativeQueue::Compute)
+                        });
+                        enqueue_f32_copy_with(
+                            &rank.device,
+                            chain_charges,
+                            rank.f32_copy_kernel.as_ref().expect("f32_copy prepared"),
+                            saved_t,
+                            &state.place_residuals[r_idx][place],
+                            seq,
+                        )?;
+                    }
+                    continue;
+                }
+                let bank = rank.bank.as_ref().expect("streamed rank bank");
+                let step_seq = plan.bank_steps[r_idx].as_ref().expect("bank steps")[place]
+                    .sequence();
+                let chain_group = rank.chain_pass_group.as_mut().expect("chain pass group");
+                let chain_charges = &chain_group.charges;
+                let chain_layer = chain_group.layers[layer_idx]
+                    .as_mut()
+                    .expect("chain grouped layer");
+                let split_view = &chain_layer.split_view;
+                let (combine, hidden_in, back_ports, combine_out) =
+                    if place_rows == plan.chunk_rows as u64 {
+                        (
+                            &mut chain_layer.combine,
+                            chain_layer.combine_hidden_in.as_ref(),
+                            &chain_layer.combine_back_ports,
+                            &chain_layer.combine_output,
+                        )
+                    } else {
+                        let tc = chain_layer
+                            .tail_combine
+                            .as_mut()
+                            .expect("tail combine ensured");
+                        (
+                            &mut tc.combine,
+                            tc.combine_hidden_in.as_ref(),
+                            &tc.combine_back_ports,
+                            &tc.combine_output,
+                        )
+                    };
+                let mut bindings = combine.bound.bindings();
+                if let Some(h_port) = hidden_in {
+                    let shared_in = resolve_grouped_combine_hidden(
+                        front.front_shared_inputs[r_idx][place].as_ref(),
+                        &state.place_residuals[r_idx][place],
+                    );
+                    bindings
+                        .set(chain_charges, h_port, shared_in)
+                        .map_err(|e| format!("bind chain combine hidden: {e}"))?;
+                }
+                for (port, buf) in back_ports
+                    .crossing
+                    .iter()
+                    .zip(split_view.crossing.back().iter())
+                {
+                    let sliced = buf
+                        .slice_leading(row_start, row_end)
+                        .map_err(|e| format!("slice chain combine crossing: {e}"))?;
+                    bindings
+                        .set(chain_charges, port, &sliced)
+                        .map_err(|e| format!("bind chain combine crossing: {e}"))?;
+                }
+                bindings
+                    .set(
+                        chain_charges,
+                        &back_ports.experts,
+                        &split_view.merged.experts,
+                    )
+                    .map_err(|e| format!("bind chain combine experts: {e}"))?;
+                let inv_sliced = split_view
+                    .merged
+                    .inverse
+                    .slice_leading(row_start, row_end)
+                    .map_err(|e| format!("slice chain combine inverse: {e}"))?;
+                bindings
+                    .set(chain_charges, &back_ports.inverse, &inv_sliced)
+                    .map_err(|e| format!("bind chain combine inverse: {e}"))?;
+                combine.bank_ports.bind_step(
+                    chain_charges,
+                    bank,
+                    &mut combine.slot,
+                    &mut bindings,
+                    step_seq,
+                    place_rows,
+                    None,
+                    place,
+                    None,
+                )?;
+                let out_slot = combine.outputs.take().expect("chain combine outputs");
+                let seq = state.pending[r_idx].get_or_insert_with(|| {
+                    rank.device.native_sequence(NativeQueue::Compute)
+                });
+                let out = combine
+                    .slot
+                    .attach(bindings, out_slot)
+                    .map_err(|e| format!("attach chain combine {layer_idx}: {e}"))?
+                    .queue(seq)
+                    .map_err(|e| format!("queue chain combine {layer_idx}: {e}"))?;
+                combine
+                    .bank_ports
+                    .register_parks(bank, step_seq, None, &out)?;
+                let out_t = out
+                    .exported(combine_out)
+                    .ok_or("chain combine did not export output")?;
+                if is_sharded {
+                    state.partial_ptrs[r_idx] = out_t.device_address();
+                    if need_partial_tensor {
+                        state.partial_tensors[r_idx] = Some(out_t);
+                    }
+                } else {
+                    enqueue_f32_copy_with(
+                        &rank.device,
+                        chain_charges,
+                        rank.f32_copy_kernel.as_ref().expect("f32_copy prepared"),
+                        &out_t,
+                        &state.place_residuals[r_idx][place],
+                        seq,
+                    )?;
+                }
+                combine.outputs = Some(out);
+            }
+
+            if is_sharded {
+                let step_shared: Vec<Option<Tensor>> = (0..p)
+                    .map(|r| front.front_shared_inputs[r][place].take())
+                    .collect();
+                flush_rank_sequences(
+                    &mut state.pending,
+                    &mut state.pending_ngram_indices,
+                    state.completions,
+                    &mut state.queued_ngram_reads,
+                    state.any_unfenced,
+                )?;
+                self.finish_sublayer_all_reduce(
+                    ck,
+                    layer_idx,
+                    place_elems,
+                    false,
+                    plan.is_hc,
+                    ffn.has_post_norm,
+                    plan.streams,
+                    place_use_ce,
+                    state.copy_engine_used,
+                    &state.partial_ptrs,
+                    &mut state.partial_tensors,
+                    &step_joins,
+                    Some(&step_shared),
+                    &hc_red_ptrs,
+                    &mut state.pending,
+                    &mut step_res,
+                    &mut step_res_ptrs,
+                    state.completions,
+                )?;
+                // Copy back to owned `place_residuals[r][place]` if
+                // `hc_join` / `post_norm` wrote to `output_arenas`.
+                for (r_idx, rank) in self.ranks.iter().enumerate() {
+                    if step_res_ptrs[r_idx] != state.place_residual_ptrs[r_idx][place] {
+                        let chain_charges = &rank
+                            .chain_pass_group
+                            .as_ref()
+                            .expect("chain pass group")
+                            .charges;
+                        let seq = state.pending[r_idx].get_or_insert_with(|| {
+                            rank.device.native_sequence(NativeQueue::Compute)
+                        });
+                        enqueue_f32_copy_with(
+                            &rank.device,
+                            chain_charges,
+                            rank.f32_copy_kernel.as_ref().expect("f32_copy prepared"),
+                            &step_res[r_idx],
+                            &state.place_residuals[r_idx][place],
+                            seq,
+                        )?;
+                    }
+                }
+            }
+            drop(step_res);
+            drop(step_joins);
+            for pt in &mut state.partial_tensors {
+                *pt = None;
+            }
+            for rank in self.ranks.iter_mut() {
+                let chain_layer = rank
+                    .chain_pass_group
+                    .as_mut()
+                    .expect("chain pass group")
+                    .layers[layer_idx]
+                    .as_mut()
+                    .expect("chain grouped layer");
+                if place_rows == plan.chunk_rows as u64 {
+                    recycle_outputs(&mut chain_layer.combine.outputs, &chain_layer.combine.plan)?;
+                } else if let Some(tc) = &mut chain_layer.tail_combine {
+                    recycle_outputs(&mut tc.combine.outputs, &tc.combine.plan)?;
+                }
+                let g = rank.graphs.get_mut(&ck).expect("graphs ensured");
+                if let Some(ffn) = &mut g.layers[layer_idx].ffn {
+                    ffn.recycle_post()?;
+                }
+            }
+        }
+
+        // Keep any multi-set saved partials alive until GPU wait, drop
+        // layer-scoped `Front` exports, and recycle `front_outputs` so the
+        // next layer can reuse `front_output_arenas` in FIFO stream order.
+        for rank_saved in saved_partials_all {
+            for t in rank_saved.into_iter().flatten() {
+                state.step_kept_tensors.push(t);
+            }
+        }
+        drop(front.front_shared_inputs);
+        drop(front.ffn_joins);
+        for rank in self.ranks.iter_mut() {
+            let chain_layer = rank
+                .chain_pass_group
+                .as_mut()
+                .expect("chain pass group")
+                .layers[layer_idx]
+                .as_mut()
+                .expect("chain grouped layer");
+            for out_opt in &mut chain_layer.front_outputs {
+                if let Some(out) = out_opt.take() {
+                    *out_opt = Some(
+                        out.reuse()
+                            .map_err(|e| format!("recycle chain front: {e}"))?,
+                    );
+                }
+            }
+            if plan.has_tail_class {
+                let g = rank
+                    .graphs
+                    .get_mut(&plan.tail_class_key)
+                    .expect("tail graphs ensured");
+                if let Some(ShardedFfnGraph::GroupedStreamed(fg)) =
+                    g.layers[layer_idx].ffn.as_mut()
+                {
+                    recycle_outputs(&mut fg.front.outputs, &fg.front.plan)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Phase 5b(B) dense/non-grouped FFN path inside a hybrid model.
+    fn run_chain_dense_ffn_layer(
+        &mut self,
+        plan: &ChainStepPlan<'_, '_>,
+        state: &mut ChainStepState<'_>,
+        ffn: ChainLayerFfnSpec,
+        place_shortcuts: &[Vec<Option<Tensor>>],
+    ) -> Result<(), String> {
+        let p = plan.p;
+        let layer_idx = ffn.layer_idx;
+        let is_sharded = ffn.is_sharded;
+        let need_partial_tensor = plan.need_partial_tensor();
+
+        for place in 0..plan.num_places {
+            let ck = plan.place_class_key(place);
+            let place_rows = plan.chunk_lens[place] as u64;
+            let place_elems = plan.chunk_lens[place] * (self.hidden as usize);
+            let place_use_ce = plan.use_copy_engine_ar && plan.chunk_lens[place] >= 32;
+            let hc_red_ptrs: Vec<u64> = if plan.has_reduced_buf {
+                self.ranks
+                    .iter()
+                    .map(|r| {
+                        r.graphs
+                            .get(&ck)
+                            .expect("graphs ensured")
+                            .hc_reduced_buf
+                            .as_ref()
+                            .expect("hc_reduced_buf")
+                            .device_address()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut ffn_joins: Vec<Option<Tensor>> = vec![None; p];
+            let mut ffn_shared_inputs: Vec<Option<Tensor>> = vec![None; p];
+            let mut step_res: Vec<Tensor> = (0..p)
+                .map(|r| state.place_residuals[r][place].clone())
+                .collect();
+            let mut step_res_ptrs: Vec<u64> =
+                (0..p).map(|r| state.place_residual_ptrs[r][place]).collect();
+
+            for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
+                let seq = state.pending[r_idx].get_or_insert_with(|| {
+                    rank.device.native_sequence(NativeQueue::Compute)
+                });
+                let step_seq = plan.bank_steps[r_idx]
+                    .as_ref()
+                    .map(|steps| steps[place].sequence());
+                let mut rank_flight = Vec::with_capacity(1);
+                let ffn_out = queue_whole_ffn_with_probe(
+                    rank,
+                    FfnSlotLoc::RowClass(ck),
+                    layer_idx,
+                    place_rows,
+                    &step_res[r_idx],
+                    state.place_pre[r_idx][place].as_ref(),
+                    place_shortcuts[r_idx][place].as_ref(),
+                    None,
+                    step_seq,
+                    Some(&mut rank_flight),
+                    None,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    seq,
+                )?;
+                ffn_joins[r_idx] = ffn_out.join;
+                ffn_shared_inputs[r_idx] = ffn_out.shared_input;
+                if let Some(p_out) = ffn_out.pre {
+                    let chain_charges = &rank
+                        .chain_pass_group
+                        .as_ref()
+                        .expect("chain pass group")
+                        .charges;
+                    let owned_pre = Tensor::zeros(chain_charges, Element::f32(), p_out.extents())
+                        .map_err(|e| format!("alloc chain dense ffn pre: {e}"))?;
+                    enqueue_f32_copy_with(
+                        &rank.device,
+                        chain_charges,
+                        rank.f32_copy_kernel.as_ref().expect("f32_copy prepared"),
+                        &p_out,
+                        &owned_pre,
+                        seq,
+                    )?;
+                    state.place_pre[r_idx][place] = Some(owned_pre);
+                }
+                if is_sharded {
+                    state.partial_ptrs[r_idx] = ffn_out.output.device_address();
+                    if need_partial_tensor {
+                        state.partial_tensors[r_idx] = Some(ffn_out.output);
+                    }
+                } else {
+                    step_res_ptrs[r_idx] = ffn_out.output.device_address();
+                    step_res[r_idx] = ffn_out.output;
+                }
+            }
+            if is_sharded {
+                flush_rank_sequences(
+                    &mut state.pending,
+                    &mut state.pending_ngram_indices,
+                    state.completions,
+                    &mut state.queued_ngram_reads,
+                    state.any_unfenced,
+                )?;
+                self.finish_sublayer_all_reduce(
+                    ck,
+                    layer_idx,
+                    place_elems,
+                    false,
+                    plan.is_hc,
+                    ffn.has_post_norm,
+                    plan.streams,
+                    place_use_ce,
+                    state.copy_engine_used,
+                    &state.partial_ptrs,
+                    &mut state.partial_tensors,
+                    &ffn_joins,
+                    Some(&ffn_shared_inputs),
+                    &hc_red_ptrs,
+                    &mut state.pending,
+                    &mut step_res,
+                    &mut step_res_ptrs,
+                    state.completions,
+                )?;
+            }
+            for (r_idx, rank) in self.ranks.iter().enumerate() {
+                if step_res_ptrs[r_idx] != state.place_residual_ptrs[r_idx][place] {
+                    let chain_charges = &rank
+                        .chain_pass_group
+                        .as_ref()
+                        .expect("chain pass group")
+                        .charges;
+                    let seq = state.pending[r_idx].get_or_insert_with(|| {
+                        rank.device.native_sequence(NativeQueue::Compute)
+                    });
+                    enqueue_f32_copy_with(
+                        &rank.device,
+                        chain_charges,
+                        rank.f32_copy_kernel.as_ref().expect("f32_copy prepared"),
+                        &step_res[r_idx],
+                        &state.place_residuals[r_idx][place],
+                        seq,
+                    )?;
+                }
+            }
+            drop(step_res);
+            drop(ffn_joins);
+            for pt in &mut state.partial_tensors {
+                *pt = None;
+            }
+            for rank in self.ranks.iter_mut() {
+                let g = rank.graphs.get_mut(&ck).expect("graphs ensured");
+                if let Some(ffn) = &mut g.layers[layer_idx].ffn {
+                    ffn.recycle()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Phase 5c of `step_streamed_prompt_chain`: exit (`hc_collapse` +
+    /// `readout`) on the last place, final flush, and optional device argmax.
+    fn run_chain_exit_phase(
+        &mut self,
+        plan: &ChainStepPlan<'_, '_>,
+        state: &mut ChainStepState<'_>,
+    ) -> Result<Vec<Option<Tensor>>, String> {
+        let p = plan.p;
+        let last_place = plan.num_places - 1;
+        let last_ck = plan.place_class_key(last_place);
+        let mut last_residuals: Vec<Tensor> = (0..p)
+            .map(|r| state.place_residuals[r][last_place].clone())
+            .collect();
+        if plan.is_hc {
+            for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
+                let g = rank.graphs.get_mut(&last_ck).expect("graphs ensured");
+                if let Some(collapse) = &mut g.hc_collapse {
+                    let seq = state.pending[r_idx].get_or_insert_with(|| {
+                        rank.device.native_sequence(NativeQueue::Compute)
+                    });
+                    let mut b = collapse.bound.bindings();
+                    b.set(&rank.charges, &collapse.streams_in, &last_residuals[r_idx])
+                        .map_err(|e| format!("bind chain hc collapse streams: {e}"))?;
+                    if let (Some(p_port), Some(p_val)) =
+                        (&collapse.pre_in, &state.place_pre[r_idx][last_place])
+                    {
+                        b.set(&rank.charges, p_port, p_val)
+                            .map_err(|e| format!("bind chain hc collapse pre: {e}"))?;
+                    }
+                    let os = collapse.outputs.take().expect("hc collapse outputs");
+                    let out = collapse
+                        .slot
+                        .attach(b, os)
+                        .map_err(|e| format!("attach chain hc collapse: {e}"))?
+                        .queue(seq)
+                        .map_err(|e| format!("queue chain hc collapse: {e}"))?;
+                    last_residuals[r_idx] = out
+                        .exported(&collapse.hidden_out)
+                        .ok_or("chain hc collapse did not export hidden")?;
+                    collapse.outputs = Some(out);
+                }
+            }
+        }
+
+        let mut logit_tensors: Vec<Option<Tensor>> = Vec::with_capacity(p);
+        let mut logit_ptrs: Vec<Option<u64>> = Vec::with_capacity(p);
+        let mut logit_counts: Vec<usize> = Vec::with_capacity(p);
+        for (r_idx, rank) in self.ranks.iter_mut().enumerate() {
+            let g = rank.graphs.get_mut(&last_ck).expect("graphs ensured");
+            if let Some(readout) = g.readout.as_mut() {
+                let mut bindings = readout.bound.bindings();
+                bindings
+                    .set(&rank.charges, &readout.hidden_in, &last_residuals[r_idx])
+                    .map_err(|e| format!("bind chain readout hidden: {e}"))?;
+                let out_slot = readout.outputs.take().expect("readout outputs available");
+                let seq = state.pending[r_idx]
+                    .get_or_insert_with(|| rank.device.native_sequence(NativeQueue::Compute));
+                let out = readout
+                    .slot
+                    .attach(bindings, out_slot)
+                    .map_err(|e| format!("attach chain readout: {e}"))?
+                    .queue(seq)
+                    .map_err(|e| format!("queue chain readout: {e}"))?;
+                let logits_t = out
+                    .exported(&readout.logits_out)
+                    .ok_or("chain readout graph did not export logits")?;
+                readout.outputs = Some(out);
+                logit_ptrs.push(Some(logits_t.device_address()));
+                logit_counts.push(rank.vocab_len as usize);
+                state.argmax_participated[r_idx] = true;
+                logit_tensors.push(Some(logits_t));
+            } else {
+                logit_ptrs.push(None);
+                logit_counts.push(0);
+                logit_tensors.push(None);
+            }
+        }
+        flush_rank_sequences(
+            &mut state.pending,
+            &mut state.pending_ngram_indices,
+            state.completions,
+            &mut state.queued_ngram_reads,
+            state.any_unfenced,
+        )?;
+        if !plan.collect_full_logits {
+            if let Some(cuda_streams) = plan.streams {
+                unsafe {
+                    self.device_group
+                        .collectives()
+                        .enqueue_argmax_f32_on_streams(&logit_ptrs, &logit_counts, cuda_streams)
+                        .map_err(|e| format!("enqueue chain device argmax: {e}"))?;
+                }
+                *state.argmax_enqueued = true;
+            }
+        }
+        Ok(logit_tensors)
     }
 
     /// Transactional 1-place `chunk_rows` fallback when VRAM headroom or
@@ -26016,6 +27057,7 @@ fn queue_rank_mixer_layer(
     residual_ptr: &mut u64,
     pre_tensor: &mut Option<Tensor>,
     attn_join: &mut Option<Tensor>,
+    shortcut_tensor: &mut Option<Tensor>,
     partial_ptr: &mut u64,
     partial_tensor: &mut Option<Tensor>,
     need_partial_tensor: bool,
@@ -26037,6 +27079,7 @@ fn queue_rank_mixer_layer(
             partial_out,
             join_out,
             pre_out,
+            shortcut_out,
             tap_out,
             hc_join: _,
             post_norm: _,
@@ -26072,6 +27115,7 @@ fn queue_rank_mixer_layer(
                 .ok_or("mixer graph did not export partial")?;
             let tap_t = tap_out.as_ref().and_then(|t| out.exported(t));
             *attn_join = join_out.as_ref().and_then(|j| out.exported(j));
+            *shortcut_tensor = shortcut_out.as_ref().and_then(|s| out.exported(s));
             if let Some(p_out) = pre_out {
                 *pre_tensor = out.exported(p_out);
             }
@@ -26101,6 +27145,7 @@ fn queue_rank_mixer_layer(
             hidden_out,
             join_out,
             pre_out,
+            shortcut_out,
             tap_out,
             hc_join: _,
         } => {
@@ -26142,6 +27187,7 @@ fn queue_rank_mixer_layer(
                 .ok_or("recurrent graph did not export hidden")?;
             let tap_t = tap_out.as_ref().and_then(|t| out.exported(t));
             *attn_join = join_out.as_ref().and_then(|j| out.exported(j));
+            *shortcut_tensor = shortcut_out.as_ref().and_then(|s| out.exported(s));
             if let Some(p_out) = pre_out {
                 *pre_tensor = out.exported(p_out);
             }
@@ -26170,6 +27216,7 @@ fn queue_rank_whole_ffn_fast(
     rows: u64,
     ffn_in: &Tensor,
     pre_in_val: Option<&Tensor>,
+    shortcut_in_val: Option<&Tensor>,
     bank_step_seq: Option<u64>,
     seq: &mut NativeGraphSequence,
 ) -> Result<(WholeFfnLaunchOutputs, Option<u64>), String> {
@@ -26181,6 +27228,13 @@ fn queue_rank_whole_ffn_fast(
         bindings
             .set(charges, p_port, p_val)
             .map_err(|e| format!("bind ffn pre: {e}"))?;
+    }
+    if let Some(s_port) = &ffn.shortcut_in {
+        let s_val = shortcut_in_val
+            .ok_or_else(|| format!("layer {layer_idx}: missing FFN shortcut input tensor"))?;
+        bindings
+            .set(charges, s_port, s_val)
+            .map_err(|e| format!("bind ffn shortcut: {e}"))?;
     }
     let mut reserved_gen: Option<(&crate::experts::ExpertBank, u64)> = None;
     if let (Some(bp), Some(bank), Some(step_seq)) = (&ffn.bank_ports, bank, bank_step_seq) {
@@ -26232,6 +27286,7 @@ fn queue_rank_whole_ffn_fast(
         return Err("ffn graph did not export output".into());
     };
     let join_t = ffn.join_out.as_ref().and_then(|j| out.exported(j));
+    let shared_input_t = ffn.shared_input_out.as_ref().and_then(|s| out.exported(s));
     let pre_t = ffn.pre_out.as_ref().and_then(|p| out.exported(p));
     let tap_t = ffn.tap_out.as_ref().and_then(|t| out.exported(t));
     let sharded = ffn.sharded;
@@ -26242,6 +27297,7 @@ fn queue_rank_whole_ffn_fast(
             output: out_t,
             sharded,
             join: join_t,
+            shared_input: shared_input_t,
             pre: pre_t,
             tap: tap_t,
         },
@@ -26630,7 +27686,9 @@ fn queue_grouped_streamed_ffn_layer(
     rows: u64,
     ffn_inputs: &[Tensor],
     mut pre_tensors: Option<&mut [Option<Tensor>]>,
+    shortcut_inputs: Option<&[Option<Tensor>]>,
     mut ffn_joins: Option<&mut [Option<Tensor>]>,
+    mut ffn_shared_inputs: Option<&mut [Option<Tensor>]>,
     partial_ptrs: &mut [u64],
     mut partial_tensors: Option<&mut [Option<Tensor>]>,
     bank_steps: &[Option<crate::experts::ExpertStep>],
@@ -26688,6 +27746,16 @@ fn queue_grouped_streamed_ffn_layer(
                     .map_err(|e| format!("bind grouped ffn front pre: {e}"))?;
             }
         }
+        if let Some(s_port) = &grouped.front_shortcut_in {
+            let s_val = shortcut_inputs
+                .and_then(|s| s[r_idx].as_ref())
+                .ok_or_else(|| {
+                    format!("rank {r_idx} layer {layer_idx}: missing grouped FFN shortcut tensor")
+                })?;
+            bindings
+                .set(&rank.charges, s_port, s_val)
+                .map_err(|e| format!("bind grouped ffn front shortcut: {e}"))?;
+        }
         for (port, buf) in grouped
             .front_crossing
             .iter()
@@ -26727,7 +27795,11 @@ fn queue_grouped_streamed_ffn_layer(
             .bank_ports
             .register_parks(bank, step_seq, None, &out)?;
         if let Some(shared_in) = &grouped.shared_input_out {
-            front_shared_inputs[r_idx] = out.exported(shared_in);
+            let exported = out.exported(shared_in);
+            if let Some(dst) = ffn_shared_inputs.as_deref_mut() {
+                dst[r_idx] = exported.clone();
+            }
+            front_shared_inputs[r_idx] = exported;
         }
         if let Some(joins) = ffn_joins.as_deref_mut() {
             joins[r_idx] = grouped.join_out.as_ref().and_then(|j| out.exported(j));
@@ -30326,6 +31398,7 @@ mod tests {
                 partial_out: out,
                 join_out: None,
                 pre_out: None,
+                shortcut_out: None,
                 tap_out: None,
                 hc_join: None,
                 post_norm: None,
@@ -30929,7 +32002,7 @@ mod tests {
                     } else {
                         operators::routed::graph::RoutedSum::Residual
                     };
-                    operators::routed::graph::general_routed_with_ownership(
+                    operators::routed::graph::general_routed(
                         &mut g,
                         gen_kernels.into(),
                         LayerBank::Held,
@@ -30940,14 +32013,15 @@ mod tests {
                         &mut weights,
                         &mut consts,
                         Some(&input_t),
-                        sum_mode,
+                        operators::routed::graph::RoutedTarget::Full(sum_mode),
                         &rows_dim,
                         seismic::Argument::from(eps),
-                        None,
-                        owned,
-                        None,
+                        operators::routed::graph::GeneralRoutedOptions {
+                            owned,
+                            ..Default::default()
+                        },
                     )
-                    .expect("general_routed_with_ownership")
+                    .expect("general_routed")
                     .0
                 }
                 other => panic!("unexpected feed_forward variant: {:?}", std::mem::discriminant(other)),
@@ -31736,7 +32810,7 @@ mod tests {
                         } else {
                             operators::routed::graph::RoutedSum::Residual
                         };
-                        operators::routed::graph::general_routed_with_ownership(
+                        operators::routed::graph::general_routed(
                             &mut g,
                             gen_kernels.into(),
                             LayerBank::Held,
@@ -31747,14 +32821,15 @@ mod tests {
                             &mut w_ports,
                             &mut consts,
                             Some(&input_t),
-                            sum_mode,
+                            operators::routed::graph::RoutedTarget::Full(sum_mode),
                             &rows_dim,
                             seismic::Argument::from(eps),
-                            None,
-                            owned,
-                            None,
+                            operators::routed::graph::GeneralRoutedOptions {
+                                owned,
+                                ..Default::default()
+                            },
                         )
-                        .expect("general_routed_with_ownership")
+                        .expect("general_routed")
                         .0
                     }
                     other => {
@@ -33191,8 +34266,19 @@ mod tests {
                 domain
                     .open_served(&mut bindings, req, None)
                     .expect("open served");
-                let (p1_logits, b1) =
-                    run_p1_step(domain, bindings, req, WorkKind::Prefill, toks, 0);
+                // Chunk P=1 prefill at `chunk_rows = 24` to match P=2's per-place
+                // GEMM row shape and avoid synthetic top-k router tie flips between
+                // 96/92-row and 24-row prefill passes.
+                let mut b1 = bindings;
+                let mut p1_logits = Vec::new();
+                let mut pos = 0usize;
+                for chunk in toks.chunks(chunk_rows as usize) {
+                    let (logits, b_next) =
+                        run_p1_step(domain, b1, req, WorkKind::Prefill, chunk, pos);
+                    b1 = b_next;
+                    p1_logits = logits;
+                    pos += chunk.len();
+                }
                 let (decode_logits, b2) = if follow_decode {
                     let next_tok = argmax(&p1_logits);
                     let (dlogits, b2) = run_p1_step(
@@ -33214,8 +34300,8 @@ mod tests {
                 run_case(&mut domain, bindings, RequestId(1), &exact_tokens, true);
             let (grouped_l, _, mut b2) =
                 run_case(&mut domain, b1, RequestId(2), &grouped_tail_tokens, false);
-            // For Case C (53 = 48 + 5), P=2 executes the 5-token tail via `StepRoute::Decode`
-            // (1-token decode steps), so match that route on P=1 (`48` prefill + `5 × 1` decode)
+            // For Case C (53 = 2 * 24 + 5), P=2 executes the 5-token tail via `StepRoute::Decode`
+            // (1-token decode steps), so match that route on P=1 (`2 * 24` prefill + `5 × 1` decode)
             // to avoid GEMM-vs-GEMV top-k router tie flips on synthetic weights.
             let decode_tail_l = {
                 let req = RequestId(3);
@@ -33225,14 +34311,20 @@ mod tests {
                 domain
                     .open_served(&mut b2, req, None)
                     .expect("open served C");
-                let (_, mut b_cur) = run_p1_step(
-                    &mut domain,
-                    b2,
-                    req,
-                    WorkKind::Prefill,
-                    &decode_tail_tokens[..48],
-                    0,
-                );
+                let mut b_cur = b2;
+                let mut pos = 0usize;
+                for chunk in decode_tail_tokens[..48].chunks(chunk_rows as usize) {
+                    let (_, b_next) = run_p1_step(
+                        &mut domain,
+                        b_cur,
+                        req,
+                        WorkKind::Prefill,
+                        chunk,
+                        pos,
+                    );
+                    b_cur = b_next;
+                    pos += chunk.len();
+                }
                 let mut last_logits = Vec::new();
                 for (i, &tok) in decode_tail_tokens[48..].iter().enumerate() {
                     let (dl, b_next) = run_p1_step(
@@ -34616,6 +35708,9 @@ mod tests {
                     key_heads: rec_k,
                     value_heads: rec_v,
                     width: state,
+                    value_width: None,
+                    householder_steps: 1,
+                    gate_norm_order: magnitude_family_contracts::GateNormOrder::NormBeforeGate,
                     head_mapping: RecurrentHeadMapping::Tiled,
                     query_key_value: desc(format!("blk.{idx}.attn_qkv"), &[rec_channels, hidden]),
                     beta: desc(format!("blk.{idx}.ssm_beta"), &[rec_v, hidden]),
@@ -34624,6 +35719,7 @@ mod tests {
                         alpha: desc(format!("blk.{idx}.ssm_alpha"), &[rec_v, hidden]),
                         time_bias: desc(format!("blk.{idx}.ssm_dt"), &[rec_v]),
                         decay: desc(format!("blk.{idx}.ssm_a"), &[rec_v]),
+                        decay_min: None,
                     },
                     key_norm_epsilon: 1e-6 * state as f64,
                     norm: rms(format!("blk.{idx}.ssm_norm"), state),
@@ -35386,6 +36482,7 @@ mod tests {
             width: 64,
             query: IndexerQuery {
                 input: IndexerInput::Hidden,
+                pre_norm: None,
                 projection: w("blk.1.indexer.q_proj", &[128, hidden]),
                 norm: HeadNorm::Rms(RmsNorm {
                     weight: w("blk.1.indexer.q_norm", &[64]),
@@ -35422,6 +36519,7 @@ mod tests {
                 width: 64,
                 query: IndexerQuery {
                     input: IndexerInput::Hidden,
+                    pre_norm: None,
                     projection: w("blk.0.indexer.q_proj", &[128, glm_hidden]),
                     norm: HeadNorm::None,
                     rounding: RowRounding::None,
@@ -35753,6 +36851,7 @@ mod tests {
                 alpha: w("blk.0.ssm_alpha", &[delta.value_heads, hidden]),
                 time_bias: w("blk.0.ssm_dt", &[delta.value_heads]),
                 decay: w("blk.0.ssm_a", &[delta.value_heads]),
+                decay_min: None,
             };
             delta.output_gate.projection = magnitude_family_contracts::GateProjection::Full(w(
                 "blk.0.attn_gate",
@@ -35781,6 +36880,7 @@ mod tests {
                 width,
                 query: IndexerQuery {
                     input: IndexerInput::Hidden,
+                    pre_norm: None,
                     projection: w("blk.1.indexer.q_proj", &[2 * width, hidden]),
                     norm: HeadNorm::Rms(rms("blk.1.indexer.q_norm", width)),
                     rounding: RowRounding::None,
@@ -36739,6 +37839,7 @@ mod tests {
                             intermediate: hidden,
                             up: FeedForwardUp::Plain {
                                 activation: ActivationFunction::Silu,
+                                limit: None,
                                 up: w("draft.blk.0.ffn_up.weight", &[hidden, hidden]),
                             },
                             down: w("draft.blk.0.ffn_down.weight", &[hidden, hidden]),
@@ -37297,6 +38398,7 @@ mod tests {
                 alpha: WeightDescriptor::stored("blk.0.ssm_alpha", &[delta.value_heads, qwen_hidden]),
                 time_bias: WeightDescriptor::stored("blk.0.ssm_dt", &[delta.value_heads]),
                 decay: WeightDescriptor::stored("blk.0.ssm_a", &[delta.value_heads]),
+                decay_min: None,
             };
             delta.output_gate.projection = GateProjection::Full(WeightDescriptor::stored(
                 "blk.0.attn_gate",
